@@ -188,6 +188,37 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
         raise RuntimeError(f"download failed after 3 tries: {last}")
 
 
+async def download_subtitles(anime_title: str, slug: str, episode: int, audio: str,
+                             job_id: int, progress=None) -> dict:
+    """Fetch only the English subtitle of one episode, converted to SRT."""
+    audio = "dub" if audio == "dub" else "sub"
+    outdir = Path(DOWNLOAD_DIR) / str(job_id)
+    outdir.mkdir(parents=True, exist_ok=True)
+    target = outdir / f"{safe_name(anime_title)} - E{episode:03d} [{audio}].srt"
+
+    async with semaphore():
+        last = None
+        for attempt in range(1, 4):
+            if attempt > 1:
+                await _report(progress, f"retrying ({attempt}/3)")
+                await asyncio.sleep(3 * attempt)
+            try:
+                await _report(progress, "fetching subtitles")
+                info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
+                urls = info.get("subtitles") or []
+                if not urls:
+                    raise RuntimeError("this episode has no English subtitle track")
+                path = await _subtitle(urls, target)
+                if not path or not path.exists() or path.stat().st_size < 200:
+                    raise RuntimeError("subtitle download failed")
+                await _report(progress, "subtitle ready")
+                return {"path": str(path), "subs": None, "size": path.stat().st_size,
+                        "quality": "srt", "audio": audio}
+            except Exception as exc:
+                last = exc
+        raise RuntimeError(f"subtitle failed after 3 tries: {last}")
+
+
 def _rm(path: Path):
     try:
         if path.exists():

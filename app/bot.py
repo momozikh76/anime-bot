@@ -14,7 +14,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from . import db, downloader
+from . import db, downloader, backup
 from .config import (
     BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES,
     DAILY_LIMIT_PER_USER, MAX_FILE_MB,
@@ -90,8 +90,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "2. Pick the title\n"
         "3. Pick Sub or Dub\n"
         "4. Pick an episode\n"
-        "5. Pick 480p or 720p\n"
-        "6. Pick Telegram / Drive / GitHub\n\n"
+        "5. Choose video + subtitles, or subtitles only (.srt)\n"
+        "6. Pick 480p or 720p\n"
+        "7. Pick Telegram / Drive / GitHub\n\n"
         "<b>Commands</b>\n"
         "/start - main menu\n"
         "/history - your last downloads\n"
@@ -235,11 +236,31 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("Session expired. Send /start and search again.")
             return
         ud["episode"] = int(data.split(":")[1])
+        rows = [
+            [InlineKeyboardButton("Video + English subtitles",
+                                  callback_data="kind:video")],
+            [InlineKeyboardButton("English subtitles only (.srt)",
+                                  callback_data="kind:srt")],
+        ]
+        await q.edit_message_text(f"Episode {ud['episode']} - what do you need?",
+                                  reply_markup=kb(rows))
+        return
+
+    if data == "kind:video":
+        ud["kind"] = "video"
         rows = [[InlineKeyboardButton(v, callback_data=f"q:{k}")] for k, v in QUALITIES.items()]
         await q.edit_message_text(f"Episode {ud['episode']} - pick quality:", reply_markup=kb(rows))
         return
 
+    if data == "kind:srt":
+        ud["kind"] = "srt"
+        ud["quality"] = "srt"
+        ud["target"] = "telegram"
+        await confirm(q, ud)
+        return
+
     if data.startswith("q:"):
+        ud["kind"] = "video"
         ud["quality"] = data.split(":")[1]
         rows = [[InlineKeyboardButton(v, callback_data=f"to:{k}")] for k, v in TARGET_LABEL.items()]
         await q.edit_message_text("Where should I send it?", reply_markup=kb(rows))
@@ -293,14 +314,18 @@ async def show_episodes(q, ud, page: int):
 
 async def confirm(q, ud):
     meta = ud.get("meta", {})
-    text = (
-        f"<b>{meta.get('title','?')}</b>\n"
-        f"Episode {ud.get('episode')}\n"
-        f"Audio: {ud.get('audio')}\n"
-        f"Quality: {QUALITIES.get(ud.get('quality'), ud.get('quality'))}\n"
-        f"Upload: {TARGET_LABEL.get(ud.get('target'), ud.get('target'))}"
-    )
-    await q.edit_message_text(text, parse_mode=ParseMode.HTML,
+    kind = ud.get("kind", "video")
+    lines = [
+        f"<b>{meta.get('title','?')}</b>",
+        f"Episode {ud.get('episode')}",
+        f"Audio: {ud.get('audio')}",
+    ]
+    if kind == "srt":
+        lines.append("Content: English subtitles only (.srt) -> Telegram")
+    else:
+        lines.append(f"Quality: {QUALITIES.get(ud.get('quality'), ud.get('quality'))}")
+        lines.append(f"Upload: {TARGET_LABEL.get(ud.get('target'), ud.get('target'))}")
+    await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
                               reply_markup=kb([[InlineKeyboardButton("Start", callback_data="go")],
                                                [InlineKeyboardButton("Back", callback_data="search")]]))
 
@@ -359,11 +384,15 @@ async def start_job(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     ud = context.user_data
     meta = ud.get("meta") or {"title": ud.get("title", "Video"), "slug": ud.get("slug", "direct")}
+    kind = "video" if ud.get("mode") == "direct" else ud.get("kind", "video")
+    if kind == "srt":
+        ud["target"] = "telegram"
+        ud["quality"] = "srt"
     job_id = db.create_job(
         update.effective_user.id, meta.get("title", "Video"), meta.get("slug", "direct"),
         int(ud.get("episode") or 1), ud.get("audio", "sub"),
         ud.get("quality", "720"), ud.get("target", "telegram"),
-        chat_id=q.message.chat_id, message_id=q.message.message_id,
+        chat_id=q.message.chat_id, message_id=q.message.message_id, kind=kind,
     )
     await q.edit_message_text("Queued. Working...")
     asyncio.create_task(run_job(context.application, update.effective_user.id, job_id,
@@ -377,6 +406,7 @@ def ud_from_job(job: dict) -> dict:
         "audio": job.get("audio") or "sub",
         "quality": job.get("quality") or "720",
         "target": job.get("target") or "telegram",
+        "kind": job.get("kind") or "video",
     }
 
 
@@ -442,7 +472,15 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                                   "slug": ud.get("slug") or "direct"}
         db.update_job(job_id, status="running", chat_id=chat_id, message_id=message_id)
 
-        if ud.get("mode") == "direct" and ud.get("direct_url"):
+        kind = ud.get("kind", "video")
+        if kind == "srt":
+            if not meta.get("slug") or meta.get("slug") == "direct":
+                raise RuntimeError("job data incomplete")
+            await edit("Fetching subtitles...")
+            res = await downloader.download_subtitles(
+                meta["title"], meta["slug"], int(ud.get("episode") or 1),
+                ud.get("audio", "sub"), job_id, progress=edit)
+        elif ud.get("mode") == "direct" and ud.get("direct_url"):
             await edit("Downloading directly...")
             res = await downloader.download_direct(ud["direct_url"], meta["title"], job_id,
                                                    ud.get("quality", "720"))
@@ -461,7 +499,11 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
 
         target = ud.get("target", "telegram")
         link = None
-        if target == "drive":
+        if kind == "srt":
+            cap = (f"{meta['title']} - E{int(ud.get('episode') or 1):03d} "
+                   f"[{ud.get('audio', 'sub')}] English subtitles")
+            await _send_file(bot, "document", chat_id, res["path"], cap)
+        elif target == "drive":
             info = await asyncio.to_thread(gdrive.upload, res["path"])
             link = info["link"]
             await send_text(bot, chat_id, f"Google Drive:\n{info['view']}\n{info['link']}")
@@ -536,14 +578,21 @@ async def _probe_source():
 
 
 async def _housekeeping():
+    ticks = 0
     while True:
         try:
-            removed = await asyncio.to_thread(downloader.sweep_old, 12)
-            if removed:
-                log.info("swept %d stale download dir(s)", removed)
+            await asyncio.to_thread(backup.upload)
         except Exception:
             pass
-        await asyncio.sleep(3600)
+        try:
+            if ticks % 12 == 0:
+                removed = await asyncio.to_thread(downloader.sweep_old, 12)
+                if removed:
+                    log.info("swept %d stale download dir(s)", removed)
+        except Exception:
+            pass
+        ticks += 1
+        await asyncio.sleep(300)
 
 
 async def _startup(app: Application):
