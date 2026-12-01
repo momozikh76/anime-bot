@@ -1,0 +1,43 @@
+import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", str(DATA_DIR / "downloads")))
+DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+
+# Optional: local Bot API (raises the 50 MB bot upload limit to 2000 MB)
+BOT_API_URL = os.getenv("BOT_API_URL", "").strip().rstrip("/")
+
+# Optional proxy for scraping/downloading, e.g. http://user:pass@host:port
+PROXY = os.getenv("PROXY", "").strip()
+
+# Google Drive
+GDRIVE_CLIENT_JSON = os.getenv("GDRIVE_CLIENT_JSON", "").strip()
+GDRIVE_TOKEN_JSON = os.getenv("GDRIVE_TOKEN_JSON", "").strip()
+GDRIVE_FOLDER_ID = os.getenv("GDRIVE_FOLDER_ID", "").strip()
+
+# GitHub release mirror
+GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN", "").strip()
+                or os.getenv("GITHUB_PAT", "").strip())
+GITHUB_REPO = os.getenv("GITHUB_REPO", "anime--sotarge").strip()
+
+# Limits
+MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "1900"))
+DAILY_LIMIT_PER_USER = int(os.getenv("DAILY_LIMIT_PER_USER", "15"))
+
+SITE_HOSTS = ["https://anikototv.bz", "https://anikototv.site", "https://anikototv.to"]
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+QUALITIES = {"480": "480p", "720": "720p"}

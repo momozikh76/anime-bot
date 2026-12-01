@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: anime-downloader-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        value: anime--sotarge
+      - key: GDRIVE_TOKEN_JSON
+        sync: false
+      - key: GDRIVE_FOLDER_ID
+        sync: false
+      - key: ADMIN_IDS
+        value: "73627540"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "1"
+      - key: DATA_DIR
+        value: /tmp/data
+      - key: DOWNLOAD_DIR
+        value: /tmp/data/downloads

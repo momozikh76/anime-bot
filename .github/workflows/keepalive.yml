@@ -1,0 +1,52 @@
+name: keepalive
+
+# Keeps the Render free service awake and redeploys it automatically if it dies.
+# Scheduled runs on a public repository are free and need no account or card.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ping the bot
+        env:
+          URL: ${{ vars.SERVICE_URL || 'https://anime-downloader-bot-k71s.onrender.com' }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 "$URL/healthz" || true)
+          echo "health=$code"
+          if [ "$code" != "200" ]; then
+            echo "service is down, asking Render to redeploy"
+            curl -s -X POST "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys" \
+              -H "Authorization: Bearer $RENDER_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d '{"clearCache":"do_not_clear"}' | head -c 400
+            echo
+          fi
+
+      - name: keep scheduled workflows enabled
+        if: always()
+        run: |
+          if [ "$(date +%d)" != "01" ]; then exit 0; fi
+          git config user.name "keepalive"
+          git config user.email "keepalive@users.noreply.github.com"
+          date -u +%Y-%m > .keepalive
+          git add .keepalive
+          git diff --cached --quiet && exit 0
+          git commit -m "keepalive $(date -u +%Y-%m)"
+          git push

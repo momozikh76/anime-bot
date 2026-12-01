@@ -1,0 +1,84 @@
+name: fallback-runner
+
+# If the always-on host is unreachable (crashed, or its free hours are used up),
+# run the bot here for up to ~5.5 hours and chain the next run automatically.
+# Telegram keeps updates for 24h, so nothing is lost between runs.
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: fallback-runner
+  cancel-in-progress: false
+
+jobs:
+  fallback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: is the main host healthy?
+        id: check
+        env:
+          URL: ${{ vars.SERVICE_URL || 'https://anime-downloader-bot-k71s.onrender.com' }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 40 "$URL/healthz" || true)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "main host health=$code"
+
+      - name: set up python
+        if: steps.check.outputs.code != '200'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: install ffmpeg and deps
+        if: steps.check.outputs.code != '200'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt
+
+      - name: run the bot until the main host returns
+        if: steps.check.outputs.code != '200'
+        env:
+          URL: ${{ vars.SERVICE_URL || 'https://anime-downloader-bot-k71s.onrender.com' }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: anime--sotarge
+          GDRIVE_TOKEN_JSON: ${{ secrets.GDRIVE_TOKEN_JSON }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          DATA_DIR: /tmp/data
+          DOWNLOAD_DIR: /tmp/data/downloads
+          MAX_CONCURRENT_DOWNLOADS: "1"
+          DAILY_LIMIT_PER_USER: "20"
+        run: |
+          python main.py &
+          BOT=$!
+          for i in $(seq 1 620); do
+            sleep 30
+            if ! kill -0 $BOT 2>/dev/null; then
+              echo "bot process exited"
+              break
+            fi
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$URL/healthz" || true)
+            if [ "$code" = "200" ]; then
+              echo "main host is back, handing over"
+              break
+            fi
+          done
+          kill $BOT 2>/dev/null || true
+
+      - name: chain the next fallback run
+        if: always() && steps.check.outputs.code != '200'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          curl -s -X POST "https://api.github.com/repos/${{ github.repository }}/actions/workflows/fallback-runner.yml/dispatches" \
+            -H "Authorization: Bearer $GH_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            -d '{"ref":"main"}' | head -c 300

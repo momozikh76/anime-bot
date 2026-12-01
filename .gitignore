@@ -1,0 +1,10 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+.env
+token.json
+testdl*/
+probe_out.mp4
+
+scripts/_*.py
