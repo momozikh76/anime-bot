@@ -82,6 +82,15 @@ def _extinf_total(text: str) -> float:
 _HLS_FLAGS: list[str] | None = None
 
 
+def ffmpeg_version() -> str:
+    try:
+        out = subprocess.run(["ffmpeg", "-version"], capture_output=True,
+                             text=True, timeout=30).stdout
+        return out.splitlines()[0].split(" Copyright")[0]
+    except Exception:
+        return "missing"
+
+
 def hls_flags() -> list[str]:
     """ffmpeg refuses HLS segments whose extension is not on its allow list.
 

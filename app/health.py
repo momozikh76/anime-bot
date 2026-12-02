@@ -26,6 +26,18 @@ class _Health(BaseHTTPRequestHandler):
             body = json.dumps(info).encode()
             self._send(200, body, "application/json")
             return
+        if self.path.startswith("/diag"):
+            info = {}
+            try:
+                from . import downloader
+                info["ffmpeg"] = downloader.ffmpeg_version()
+                info["hls_flags"] = downloader.hls_flags()
+                info["free_gb"] = round(downloader.free_gb(), 1)
+            except Exception as exc:
+                info["error"] = str(exc)[:200]
+            body = json.dumps(info).encode()
+            self._send(200, body, "application/json")
+            return
         self._send(200, b"ok")
 
     def do_HEAD(self):
