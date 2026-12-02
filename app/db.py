@@ -66,6 +66,7 @@ with _conn:
         ("message_id", "INTEGER"),
         ("attempts", "INTEGER DEFAULT 0"),
         ("kind", "TEXT DEFAULT 'video'"),
+        ("uploaded", "INTEGER DEFAULT 0"),
     ):
         if _name not in _cols:
             _conn.execute(f"ALTER TABLE jobs ADD COLUMN {_name} {_decl}")
@@ -113,7 +114,8 @@ def create_job(user_id, anime, slug, episode, audio, quality, target,
 def recover_jobs(limit: int = 20) -> list[dict]:
     """Re-queue jobs that were interrupted by a restart or a crash."""
     with _lock, _conn:
-        _conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+        _conn.execute("UPDATE jobs SET status='queued' "
+                      "WHERE status IN ('running','downloading','uploading')")
         rows = _conn.execute(
             "SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT ?", (limit,)
         ).fetchall()

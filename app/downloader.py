@@ -70,21 +70,72 @@ def _headers(referer: str) -> list[str]:
     ]
 
 
-def pick_variant(master_url: str, height: int, referer: str) -> str:
-    """Read a master playlist and return the media playlist closest to `height`."""
+def _attr(text: str, name: str) -> str:
+    m = re.search(rf'{name}="([^"]*)"', text) or re.search(rf"{name}=([^,]*)", text)
+    return m.group(1).strip() if m else ""
+
+
+def _extinf_total(text: str) -> float:
+    return sum(float(x) for x in re.findall(r"#EXTINF:([0-9.]+)", text))
+
+
+_HLS_FLAGS: list[str] | None = None
+
+
+def hls_flags() -> list[str]:
+    """ffmpeg refuses HLS segments whose extension is not on its allow list.
+
+    This CDN names every audio and video segment `seg-xxxxx.jpg` while serving
+    MPEG-TS. The options that relax that check differ between ffmpeg releases,
+    so ask the installed build which ones it knows and cache the answer.
+    """
+    global _HLS_FLAGS
+    if _HLS_FLAGS is not None:
+        return _HLS_FLAGS
+    flags: list[str] = []
+    try:
+        out = subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=hls"],
+                             capture_output=True, text=True, timeout=60)
+        help_text = (out.stdout or "") + (out.stderr or "")
+    except Exception:
+        help_text = ""
+    if "allowed_extensions" in help_text:
+        flags += ["-allowed_extensions", "ALL"]
+    if "allowed_segment_extensions" in help_text:
+        flags += ["-allowed_segment_extensions", "ALL"]
+    if "extension_picky" in help_text:
+        flags += ["-extension_picky", "0"]
+    if "seg_max_retry" in help_text:
+        flags += ["-seg_max_retry", "3"]
+    _HLS_FLAGS = flags
+    return flags
+
+
+def _playlist_text(url: str, referer: str) -> str:
     kw = {"timeout": 40, "follow_redirects": True,
           "headers": {"User-Agent": UA, "Referer": referer}}
     if PROXY:
         kw["proxy"] = PROXY
+    with httpx.Client(**kw) as c:
+        return c.get(url).text
+
+
+def pick_streams(master_url: str, height: int, referer: str, audio: str) -> dict:
+    """Pick the video variant and the right audio rendition from a master playlist.
+
+    The CDN serves audio as a separate EXT-X-MEDIA group, so a video variant on
+    its own has no sound. Returns absolute URLs plus the expected duration.
+    """
     try:
-        with httpx.Client(**kw) as c:
-            text = c.get(master_url).text
-    except Exception:
-        return master_url
+        text = _playlist_text(master_url, referer)
+    except Exception as exc:
+        raise RuntimeError(f"could not read playlist: {exc}")
+
     if "#EXT-X-STREAM-INF" not in text:
-        return master_url
-    best, best_score = master_url, 10 ** 9
+        return {"video": master_url, "audio": None, "duration": _extinf_total(text)}
+
     lines = [l.strip() for l in text.splitlines()]
+    best, best_score = master_url, 10 ** 9
     for i, line in enumerate(lines):
         if not line.startswith("#EXT-X-STREAM-INF"):
             continue
@@ -96,7 +147,48 @@ def pick_variant(master_url: str, height: int, referer: str) -> str:
         score = abs(h - height) if h <= height else (h - height) * 10
         if score < best_score:
             best, best_score = urljoin(master_url, nxt), score
-    return best
+
+    want = ("en",) if audio == "dub" else ("ja",)
+    renditions = []
+    for m in re.finditer(r"#EXT-X-MEDIA:([^\n]+)", text):
+        attrs = m.group(1)
+        if _attr(attrs, "TYPE").upper() != "AUDIO":
+            continue
+        uri = _attr(attrs, "URI")
+        if not uri:
+            continue
+        renditions.append({
+            "url": urljoin(master_url, uri),
+            "lang": _attr(attrs, "LANGUAGE").lower(),
+            "name": _attr(attrs, "NAME").lower(),
+            "default": _attr(attrs, "DEFAULT").upper() == "YES",
+        })
+
+    audio_url = None
+    if renditions:
+        chosen = (next((r for r in renditions if r["lang"].startswith(want)), None)
+                  or next((r for r in renditions if r["default"]), None)
+                  or renditions[0])
+        audio_url = chosen["url"]
+
+    video_duration = 0.0
+    try:
+        video_duration = _extinf_total(_playlist_text(best, referer))
+    except Exception:
+        pass
+    audio_duration = 0.0
+    if audio_url:
+        try:
+            audio_duration = _extinf_total(_playlist_text(audio_url, referer))
+        except Exception:
+            pass
+    # ffmpeg stops at the shorter of the two inputs, so that is the fair target.
+    if video_duration and audio_duration:
+        duration = min(video_duration, audio_duration)
+    else:
+        duration = video_duration or audio_duration
+    return {"video": best, "audio": audio_url, "duration": duration,
+            "video_duration": video_duration, "audio_duration": audio_duration}
 
 
 def probe_duration(path: str) -> float | None:
@@ -110,11 +202,30 @@ def probe_duration(path: str) -> float | None:
         return None
 
 
-def _complete(path: Path, min_seconds: float = 60) -> bool:
+def has_audio(path: str) -> bool:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=codec_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=90).stdout.strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
+def _complete(path: Path, expected: float = 0.0, want_audio: bool = True) -> bool:
     if not path.exists() or path.stat().st_size < 2_000_000:
         return False
     duration = probe_duration(str(path))
-    return duration is not None and duration >= min_seconds
+    if duration is None or duration < 60:
+        return False
+    if expected and duration < expected - 5:
+        return False
+    if want_audio and not has_audio(str(path)):
+        return False
+    return True
+
 
 
 async def download(anime_title: str, slug: str, episode: int, audio: str, quality: str,
@@ -129,49 +240,49 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
 
     async with semaphore():
         last = None
+        skip = None
         for attempt in range(1, 4):
             if attempt > 1:
                 await _report(progress, f"retrying ({attempt}/3)")
                 await asyncio.sleep(4 * attempt)
             try:
                 await _report(progress, "resolving stream")
-                info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
-                variant = await asyncio.to_thread(pick_variant, info["url"], h, info["referer"])
-                await _report(progress,
-                              f"downloading from {info.get('server', 'cdn')} at {QUALITIES[quality]}")
+                info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio, skip)
+                # If anything below fails, the next try moves to a different server.
+                skip = info.get("server")
+                streams = await asyncio.to_thread(pick_streams, info["url"], h,
+                                                  info["referer"], audio)
+                expected = float(streams.get("duration") or 0)
+                # A video job must always end up with sound: if the chosen variant has
+                # no audio rendition we retry instead of silently delivering a mute file.
+                want_audio = True
+                await _report(progress, f"downloading from {info.get('server', 'cdn')} "
+                                        f"at {QUALITIES[quality]}")
 
                 hdr = (f"Referer: {info['referer']}\r\nOrigin: https://megaplay.buzz\r\n"
                        "Accept-Language: en-US,en;q=0.9\r\n")
-                cmd = [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-extension_picky", "0",
-                    "-user_agent", UA, "-headers", hdr,
-                    "-reconnect", "1", "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "10",
-                    "-i", variant, "-c", "copy", "-bsf:a", "aac_adtstoasc",
-                    "-movflags", "+faststart", str(final),
-                ]
+                src = ["-user_agent", UA, "-headers", hdr,
+                       "-reconnect", "1", "-reconnect_streamed", "1",
+                       "-reconnect_delay_max", "10", *hls_flags()]
+                cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                       *src, "-i", streams["video"]]
+                if streams.get("audio"):
+                    cmd += [*src, "-i", streams["audio"], "-map", "0:v:0", "-map", "1:a:0"]
+                cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc",
+                        "-movflags", "+faststart", str(final)]
+
                 try:
                     await _run(cmd)
-                except Exception:
-                    await _report(progress, "ffmpeg failed, trying yt-dlp")
+                except Exception as exc:
+                    last = exc
                     _rm(final)
-                    ytdlp_cmd = [
-                        sys.executable, "-m", "yt_dlp", "-f",
-                        f"bv*[height<={h}]+ba/b[height<={h}]/b",
-                        "--merge-output-format", "mp4", "--concurrent-fragments", "4",
-                        "--retries", "10", "--fragment-retries", "20",
-                        "-o", str(final), *_headers(info["referer"]), info["url"],
-                    ]
-                    await _run(ytdlp_cmd)
+                    continue
 
-                if not _complete(final):
-                    others = sorted(outdir.glob("*.mp4"),
-                                    key=lambda p: p.stat().st_size, reverse=True)
-                    if others and _complete(others[0]):
-                        final = others[0]
-                    else:
-                        raise RuntimeError("downloaded file looks incomplete")
+                if not _complete(final, expected, want_audio):
+                    got = probe_duration(str(final))
+                    _rm(final)
+                    raise RuntimeError(f"incomplete download "
+                                       f"({got or 0:.0f}s of {expected or 0:.0f}s)")
 
                 sub_path = await _subtitle(info.get("subtitles") or [], final)
                 await _report(progress, "downloaded")
@@ -185,6 +296,33 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
             except Exception as exc:
                 last = exc
                 _rm(final)
+
+        if audio == "sub":
+            try:
+                await _report(progress, "trying a second downloader")
+                finfo = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
+                fstreams = await asyncio.to_thread(pick_streams, finfo["url"], h,
+                                                   finfo["referer"], audio)
+                await _run([sys.executable, "-m", "yt_dlp", "-f",
+                            f"bv*[height<={h}]+ba/b[height<={h}]",
+                            "--merge-output-format", "mp4", "--concurrent-fragments", "4",
+                            "--retries", "10", "--fragment-retries", "20",
+                            "-o", str(final),
+                            *_headers(finfo["referer"]), finfo["url"]])
+                if _complete(final, float(fstreams.get("duration") or 0), True):
+                    sub_path = await _subtitle(finfo.get("subtitles") or [], final)
+                    await _report(progress, "downloaded")
+                    return {
+                        "path": str(final),
+                        "subs": str(sub_path) if sub_path else None,
+                        "size": final.stat().st_size,
+                        "quality": QUALITIES[quality],
+                        "audio": audio,
+                    }
+            except Exception as exc:
+                last = exc
+                _rm(final)
+
         raise RuntimeError(f"download failed after 3 tries: {last}")
 
 
@@ -299,12 +437,14 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
             "quality": f"{h}p", "audio": "unknown"}
 
 
-def split_for_telegram(path: str, max_mb: int = 45, parts: int = 6) -> list[str]:
+def split_for_telegram(path: str, max_mb: int = 40, max_parts: int = 40) -> list[str]:
     src = Path(path)
     size_mb = src.stat().st_size / 1048576
     if size_mb <= max_mb:
         return [str(src)]
-    n = max(1, min(parts, int(size_mb // max_mb) + 1))
+    # One part per 45 MB slice, otherwise a big 720p file would produce parts
+    # larger than Telegram accepts and every upload would fail.
+    n = max(1, min(max_parts, int(-(-size_mb // max_mb))))
     seg_dir = src.parent / f"parts_{src.stem}"
     seg_dir.mkdir(exist_ok=True)
     total = probe_duration(str(src)) or 1440.0

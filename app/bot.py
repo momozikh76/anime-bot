@@ -471,28 +471,54 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         meta = ud.get("meta") or {"title": ud.get("title") or "Video",
                                   "slug": ud.get("slug") or "direct"}
         db.update_job(job_id, status="running", chat_id=chat_id, message_id=message_id)
+        job = db.get_job(job_id) or {}
 
         kind = ud.get("kind", "video")
-        if kind == "srt":
-            if not meta.get("slug") or meta.get("slug") == "direct":
-                raise RuntimeError("job data incomplete")
-            await edit("Fetching subtitles...")
-            res = await downloader.download_subtitles(
-                meta["title"], meta["slug"], int(ud.get("episode") or 1),
-                ud.get("audio", "sub"), job_id, progress=edit)
-        elif ud.get("mode") == "direct" and ud.get("direct_url"):
-            await edit("Downloading directly...")
-            res = await downloader.download_direct(ud["direct_url"], meta["title"], job_id,
-                                                   ud.get("quality", "720"))
-        else:
-            if not meta.get("slug") or meta.get("slug") == "direct":
-                raise RuntimeError("job data incomplete")
-            await edit("Fetching stream...")
-            res = await downloader.download(meta["title"], meta["slug"],
-                                            int(ud.get("episode") or 1), ud.get("audio", "sub"),
-                                            ud.get("quality", "720"), job_id, progress=edit)
+        res = None
+        keep = job.get("file_path")
+        if keep and Path(keep).exists() and Path(keep).stat().st_size > 0:
+            # A previous try already downloaded this file; never download it twice.
+            res = {"path": keep,
+                   "size": job.get("size_bytes") or Path(keep).stat().st_size,
+                   "quality": job.get("quality") or ud.get("quality", "720"),
+                   "audio": job.get("audio") or ud.get("audio", "sub"),
+                   "subs": None}
+            srt = Path(keep).with_suffix(".srt")
+            if srt.exists():
+                res["subs"] = str(srt)
+            await edit("Reusing the file from the previous try...")
 
-        db.update_job(job_id, status="downloaded", file_path=res["path"], size_bytes=res["size"])
+        if res is None:
+            if kind == "srt":
+                if not meta.get("slug") or meta.get("slug") == "direct":
+                    raise RuntimeError("job data incomplete")
+                await edit("Fetching subtitles...")
+                res = await downloader.download_subtitles(
+                    meta["title"], meta["slug"], int(ud.get("episode") or 1),
+                    ud.get("audio", "sub"), job_id, progress=edit)
+            elif ud.get("mode") == "direct" and ud.get("direct_url"):
+                await edit("Downloading directly...")
+                res = await downloader.download_direct(ud["direct_url"], meta["title"], job_id,
+                                                       ud.get("quality", "720"))
+            else:
+                if not meta.get("slug") or meta.get("slug") == "direct":
+                    raise RuntimeError("job data incomplete")
+                await edit("Fetching stream...")
+                res = await downloader.download(meta["title"], meta["slug"],
+                                                int(ud.get("episode") or 1), ud.get("audio", "sub"),
+                                                ud.get("quality", "720"), job_id, progress=edit)
+
+            db.update_job(job_id, status="downloaded", file_path=res["path"],
+                          size_bytes=res["size"])
+
+        if job.get("uploaded"):
+            # The delivery finished on an earlier try; a late error must not repeat it.
+            db.update_job(job_id, status="done", finished_at=int(time.time()))
+            await edit("Done.")
+            await send_text(bot, chat_id, "Finished. Tap below for another episode.",
+                            markup=kb([[InlineKeyboardButton("New search", callback_data="again")]]))
+            return
+
         await edit(f"Downloaded {human(res['size'])}. Uploading to "
                    f"{TARGET_LABEL.get(ud.get('target', 'telegram'))}...")
         db.update_job(job_id, status="uploading")
@@ -518,9 +544,12 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                                                     "episode": ud.get("episode") or 1,
                                                     "audio": ud.get("audio", "sub")})
 
-        db.update_job(job_id, status="done", result_link=link, finished_at=int(time.time()))
+        # Mark as delivered the moment the upload lands, so a later failure retries
+        # only the messaging and never creates a second file or a second link.
+        db.update_job(job_id, uploaded=1, result_link=link)
         db.add_history(user_id, meta["title"], int(ud.get("episode") or 1),
                        ud.get("audio", "sub"), res["quality"], target, link)
+        db.update_job(job_id, status="done", finished_at=int(time.time()))
         await edit("Done.")
         await send_text(bot, chat_id, "Finished. Tap below for another episode.",
                         markup=kb([[InlineKeyboardButton("New search", callback_data="again")]]))
@@ -537,7 +566,8 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         db.update_job(job_id, status="failed", error=msg[:400], finished_at=int(time.time()))
         await edit(f"Failed after {tries} tries: {msg}")
     finally:
-        if db.get_job(job_id) and db.get_job(job_id)["status"] == "done":
+        final_job = db.get_job(job_id)
+        if final_job and final_job["status"] == "done":
             downloader.cleanup_job_dir(job_id)
 
 
@@ -546,14 +576,13 @@ async def send_telegram(bot, chat_id, res, ud):
     cap = f"{ud['meta']['title']} - E{int(ud['episode']):03d} [{ud.get('audio')}][{res['quality']}]"
     if res["size"] > MAX_FILE_MB * 1048576:
         raise RuntimeError("file too large for the configured upload limit")
-    if res["size"] > 45 * 1048576:
-        parts = await asyncio.to_thread(downloader.split_for_telegram, str(path))
-        for i, part in enumerate(parts, 1):
-            await _send_file(bot, "document", chat_id, part,
-                             f"{cap} (part {i}/{len(parts)})")
+    parts = await asyncio.to_thread(downloader.split_for_telegram, str(path))
+    if len(parts) == 1 and path.suffix.lower() in (".mp4", ".mkv"):
+        await _send_file(bot, "video", chat_id, str(path), cap)
     else:
-        kind = "video" if path.suffix.lower() in (".mp4", ".mkv") else "document"
-        await _send_file(bot, kind, chat_id, str(path), cap)
+        for i, part in enumerate(parts, 1):
+            label = cap if len(parts) == 1 else f"{cap} (part {i}/{len(parts)})"
+            await _send_file(bot, "document", chat_id, part, label)
     if res.get("subs") and Path(res["subs"]).exists():
         await _send_file(bot, "document", chat_id, res["subs"], "English subtitles")
 
