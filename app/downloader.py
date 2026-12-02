@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import logging
 import re
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import httpx
 from .config import DOWNLOAD_DIR, PROXY, QUALITIES, UA
 from .sources import anikoto_native
 
+log = logging.getLogger("anime-bot")
 _sem = None
 
 
@@ -127,6 +130,96 @@ def _playlist_text(url: str, referer: str) -> str:
         kw["proxy"] = PROXY
     with httpx.Client(**kw) as c:
         return c.get(url).text
+
+
+def media_playlist(url: str, referer: str) -> dict:
+    """Expand a media playlist into segment URLs, duration and fMP4 init map."""
+    text = _playlist_text(url, referer)
+    segs, init = [], None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP"):
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                init = urljoin(url, m.group(1))
+            continue
+        if line.startswith("#"):
+            continue
+        segs.append(urljoin(url, line))
+    return {"segments": segs, "duration": _extinf_total(text), "init": init}
+
+
+async def _fetch_segments(segments: list[str], dest: Path, referer: str,
+                          progress, label: str, workers: int = 4) -> int:
+    """Download every segment, retrying each one and resuming earlier work.
+
+    ffmpeg abandons an HLS input at the first stalled segment and the file then
+    ends silently short. Fetching the segments ourselves lets a single bad
+    connection cost one 4-second piece instead of the whole episode.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    total = len(segments)
+    state = {"done": 0}
+    missing: list[int] = []
+    sem = asyncio.Semaphore(workers)
+    headers = {"User-Agent": UA, "Referer": referer, "Origin": "https://megaplay.buzz"}
+    limits = httpx.Limits(max_connections=workers + 2, max_keepalive_connections=workers)
+    timeout = httpx.Timeout(90.0, connect=30.0)
+    kw = {"headers": headers, "timeout": timeout, "follow_redirects": True, "limits": limits}
+    if PROXY:
+        kw["proxies"] = PROXY
+
+    async with httpx.AsyncClient(**kw) as client:
+        async def one(i: int) -> bool:
+            target = dest / f"{i:05d}.ts"
+            if target.exists() and target.stat().st_size > 500:
+                state["done"] += 1
+                return True
+            pause = 2
+            for attempt in range(1, 5):
+                wait = min(30, attempt * pause)
+                try:
+                    async with sem:
+                        r = await client.get(segments[i])
+                    if r.status_code == 200 and len(r.content) > 500:
+                        tmp = target.with_suffix(".part")
+                        tmp.write_bytes(r.content)
+                        tmp.replace(target)
+                        state["done"] += 1
+                        if state["done"] % 20 == 0 or state["done"] == total:
+                            await _report(progress, f"{label} {state['done']}/{total}")
+                        return True
+                    if r.status_code in (429, 503):
+                        # The CDN is throttling: back off harder instead of giving up.
+                        wait = max(wait, 15)
+                except Exception:
+                    pass
+                await asyncio.sleep(wait)
+            missing.append(i)
+            return False
+
+        await asyncio.gather(*(one(i) for i in range(total)))
+
+    if missing:
+        raise RuntimeError(f"{label}: {len(missing)} of {total} segments failed")
+    return total
+
+
+def _concat_segments(seg_dir: Path, count: int, out: Path) -> None:
+    with open(out, "wb") as w:
+        for i in range(count):
+            part = seg_dir / f"{i:05d}.ts"
+            if not part.exists():
+                raise RuntimeError(f"missing segment {i}")
+            with open(part, "rb") as r:
+                shutil.copyfileobj(r, w, 1048576)
+
+
+def seg_key(url: str) -> str:
+    """Identify a stream source so segments from two servers never get mixed."""
+    return hashlib.md5(url.rsplit("/", 1)[0].encode()).hexdigest()[:10]
 
 
 def pick_streams(master_url: str, height: int, referer: str, audio: str) -> dict:
@@ -268,32 +361,76 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                 await _report(progress, f"downloading from {info.get('server', 'cdn')} "
                                         f"at {QUALITIES[quality]}")
 
+                seg_root = outdir / "segments"
+                vmeta = await asyncio.to_thread(media_playlist, streams["video"], info["referer"])
+                ameta = None
+                if streams.get("audio"):
+                    ameta = await asyncio.to_thread(media_playlist, streams["audio"],
+                                                    info["referer"])
+
                 hdr = (f"Referer: {info['referer']}\r\nOrigin: https://megaplay.buzz\r\n"
                        "Accept-Language: en-US,en;q=0.9\r\n")
                 src = ["-user_agent", UA, "-headers", hdr,
                        "-reconnect", "1", "-reconnect_streamed", "1",
                        "-reconnect_delay_max", "10", *hls_flags()]
-                cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                       *src, "-i", streams["video"]]
-                if streams.get("audio"):
-                    cmd += [*src, "-i", streams["audio"], "-map", "0:v:0", "-map", "1:a:0"]
-                cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc",
-                        "-movflags", "+faststart", str(final)]
+
+                if vmeta["init"] or (ameta and ameta["init"]) or not vmeta["segments"]:
+                    # Fragmented or unusual playlist: let ffmpeg stream it directly.
+                    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                           *src, "-i", streams["video"]]
+                    if streams.get("audio"):
+                        cmd += [*src, "-i", streams["audio"],
+                                "-map", "0:v:0", "-map", "1:a:0"]
+                    cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc",
+                            "-movflags", "+faststart", str(final)]
+                else:
+                    vdir = seg_root / f"{seg_key(streams['video'])}_video"
+                    count = await _fetch_segments(vmeta["segments"], vdir, info["referer"],
+                                                  progress, "video")
+                    vts = seg_root / "video.ts"
+                    await asyncio.to_thread(_concat_segments, vdir, count, vts)
+                    shutil.rmtree(vdir, ignore_errors=True)
+                    vdur = probe_duration(str(vts)) or 0.0
+                    if expected and vdur < expected - 5:
+                        raise RuntimeError(f"video stream ends at {vdur:.0f}s "
+                                           f"of {expected:.0f}s")
+
+                    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(vts)]
+                    if ameta and ameta["segments"]:
+                        adir = seg_root / f"{seg_key(streams['audio'])}_audio"
+                        acount = await _fetch_segments(ameta["segments"], adir,
+                                                       info["referer"], progress, "audio")
+                        ats = seg_root / "audio.ts"
+                        await asyncio.to_thread(_concat_segments, adir, acount, ats)
+                        shutil.rmtree(adir, ignore_errors=True)
+                        adur = probe_duration(str(ats)) or 0.0
+                        if expected and adur < expected - 5:
+                            raise RuntimeError(f"audio stream ends at {adur:.0f}s "
+                                               f"of {expected:.0f}s")
+                        cmd += ["-i", str(ats), "-map", "0:v:0", "-map", "1:a:0",
+                                "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                                "-movflags", "+faststart", str(final)]
+                    else:
+                        cmd += ["-map", "0:v:0", "-c", "copy",
+                                "-movflags", "+faststart", str(final)]
 
                 try:
                     await _run(cmd)
                 except Exception as exc:
                     last = exc
+                    log.warning("ffmpeg failed on attempt %s: %s", attempt, exc)
                     _rm(final)
                     continue
 
                 if not _complete(final, expected, want_audio):
                     got = probe_duration(str(final))
-                    _rm(final)
+                    audio_ok = has_audio(str(final))
                     raise RuntimeError(f"incomplete download "
-                                       f"({got or 0:.0f}s of {expected or 0:.0f}s)")
+                                       f"({got or 0:.0f}s of {expected or 0:.0f}s, "
+                                       f"audio={'yes' if audio_ok else 'no'})")
 
                 sub_path = await _subtitle(info.get("subtitles") or [], final)
+                shutil.rmtree(seg_root, ignore_errors=True)
                 await _report(progress, "downloaded")
                 return {
                     "path": str(final),
@@ -304,6 +441,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                 }
             except Exception as exc:
                 last = exc
+                log.warning("download attempt %s failed: %s", attempt, exc)
                 _rm(final)
 
         if audio == "sub":

@@ -26,6 +26,9 @@ from .uploaders import github as gh
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s %(message)s")
+# One line per HTTP request would drown the useful log lines in the Render panel.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("anime-bot")
 
 TARGET_LABEL = {"telegram": "Telegram", "drive": "Google Drive", "github": "GitHub"}
