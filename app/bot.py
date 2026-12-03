@@ -1294,7 +1294,10 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                 res = {"path": "", "size": job.get("size_bytes") or 0,
                        "quality": job.get("quality") or "720",
                        "audio": job.get("audio") or "sub"}
-            await view.finish(details_card(res, ud, kind, target=ud.get("target")),
+            if job.get("target") == "telegram" and job.get("result_link"):
+                res["fallback_link"] = job["result_link"]
+            await view.finish(details_card(res, ud, kind, target=ud.get("target"),
+                                           link=job.get("result_link")),
                               markup=kb([[InlineKeyboardButton(
                                   tr(lang, "🎬 قسمت بعدی", "🎬 Next episode"),
                                   callback_data="next")],

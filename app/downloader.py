@@ -48,8 +48,9 @@ def episode_name(title: str, episode: int, audio: str = "", quality: str = "",
                  season: int = None) -> str:
     """'Blue Box S01E13 [dub] [720p]' — the naming the user asked for."""
     s = season if season else season_of(title)
-    base_title = re.sub(r"\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season)\s*$",
-                        "", title or "", flags=re.I).strip() or title
+    base_title = re.sub(
+        r"\s*[\(\[]?\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season)\s*[\)\]]?\s*$",
+        "", title or "", flags=re.I).strip() or title
     base = f"{safe_name(base_title)} S{s:02d}E{int(episode):02d}"
     if audio:
         base += f" [{audio}]"
