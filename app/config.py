@@ -18,6 +18,12 @@ ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split("
 # Optional: local Bot API (raises the 50 MB bot upload limit to 2000 MB)
 BOT_API_URL = os.getenv("BOT_API_URL", "").strip().rstrip("/")
 
+# Public address of this service. Render sets RENDER_EXTERNAL_URL automatically;
+# it is used for download links that keep the pretty file name (GitHub itself
+# replaces spaces with dots in release assets).
+PUBLIC_URL = (os.getenv("PUBLIC_URL", "").strip()
+              or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
+
 # Optional proxy for scraping/downloading, e.g. http://user:pass@host:port
 PROXY = os.getenv("PROXY", "").strip()
 

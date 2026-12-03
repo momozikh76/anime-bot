@@ -13,7 +13,7 @@ from urllib.parse import urljoin
 import httpx
 
 from .config import DOWNLOAD_DIR, PROXY, QUALITIES, UA
-from .sources import anikoto_native
+from .sources import anikoto_native, mkissa
 
 log = logging.getLogger("anime-bot")
 _sem = None
@@ -71,24 +71,27 @@ async def _report(fn, text):
 
 
 async def _run(cmd, timeout=60 * 60 * 3):
+    """Run ffmpeg/yt-dlp and keep only the last few lines of its output.
+
+    The output is read with ``communicate`` instead of line iteration: ffmpeg
+    and yt-dlp rewrite progress with bare ``\\r`` and no newline, and the
+    asyncio line reader raises ``LimitOverrunError`` once such a "line" grows
+    past 64 KB (which killed otherwise complete downloads).
+    """
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    tail = []
     try:
         async with asyncio.timeout(timeout):
-            async for raw in proc.stdout:
-                line = raw.decode("utf-8", "ignore").strip()
-                if not line:
-                    continue
-                tail.append(line)
-                del tail[:-5]
-            await proc.wait()
+            out, _ = await proc.communicate()
     except asyncio.TimeoutError:
         proc.kill()
+        await proc.wait()
         raise RuntimeError("download timed out")
+    text = (out or b"").decode("utf-8", "ignore").replace("\r", "\n")
+    tail = [line.strip() for line in text.splitlines() if line.strip()]
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg/yt-dlp failed: {' | '.join(tail)[-300:]}")
-    return "\n".join(tail)
+    return "\n".join(tail[-5:])
 
 
 def _headers(referer: str) -> list[str]:
@@ -450,6 +453,33 @@ def _complete(path: Path, expected: float = 0.0, want_audio: bool = True) -> boo
 
 
 
+def _is_direct_mp4(info: dict) -> bool:
+    return bool(info.get("direct")) and ".m3u8" not in (info.get("url") or "")
+
+
+def _download_mp4(url: str, referer: str, final: Path, expected: float = 0.0,
+                  progress=None) -> None:
+    """Fetch a whole MP4 with ffmpeg, copying the streams (no re-encode)."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-user_agent", UA,
+           "-headers", f"Referer: {referer}\r\nOrigin: {referer.rstrip('/')}\r\n",
+           "-reconnect", "1", "-reconnect_streamed", "1",
+           "-reconnect_delay_max", "10",
+           "-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+           "-movflags", "+faststart", str(final)]
+    _run_sync(cmd)
+    got = probe_duration(str(final)) or 0.0
+    if expected and got < expected - 5:
+        raise RuntimeError(f"download ends at {got:.0f}s of {expected:.0f}s")
+
+
+def _run_sync(cmd) -> None:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60 * 60 * 3)
+    if proc.returncode != 0:
+        tail = (proc.stderr or "").strip().splitlines()[-4:]
+        raise RuntimeError(f"ffmpeg failed: {' | '.join(tail)[-300:]}")
+
+
 async def download(anime_title: str, slug: str, episode: int, audio: str, quality: str,
                    job_id: int, progress=None) -> dict:
     if quality not in QUALITIES:
@@ -469,78 +499,97 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                 await asyncio.sleep(4 * attempt)
             try:
                 await _report(progress, "resolving stream")
-                info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio, skip)
+                info = await asyncio.to_thread(_resolve_info, anime_title, slug,
+                                               episode, audio, skip)
                 # If anything below fails, the next try moves to a different server.
                 skip = info.get("server")
-                streams = await asyncio.to_thread(pick_streams, info["url"], h,
-                                                  info["referer"], audio)
-                expected = float(streams.get("duration") or 0)
-                # A video job must always end up with sound: if the chosen variant has
-                # no audio rendition we retry instead of silently delivering a mute file.
-                want_audio = True
-                await _report(progress, f"downloading from {info.get('server', 'cdn')} "
-                                        f"at {QUALITIES[quality]}")
-
-                seg_root = outdir / "segments"
-                vmeta = await asyncio.to_thread(media_playlist, streams["video"], info["referer"])
-                ameta = None
-                if streams.get("audio"):
-                    ameta = await asyncio.to_thread(media_playlist, streams["audio"],
-                                                    info["referer"])
-
-                hdr = (f"Referer: {info['referer']}\r\nOrigin: https://megaplay.buzz\r\n"
-                       "Accept-Language: en-US,en;q=0.9\r\n")
-                src = ["-user_agent", UA, "-headers", hdr,
-                       "-reconnect", "1", "-reconnect_streamed", "1",
-                       "-reconnect_delay_max", "10", *hls_flags()]
-
-                if vmeta["init"] or (ameta and ameta["init"]) or not vmeta["segments"]:
-                    # Fragmented or unusual playlist: let ffmpeg stream it directly.
-                    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                           *src, "-i", streams["video"]]
-                    if streams.get("audio"):
-                        cmd += [*src, "-i", streams["audio"],
-                                "-map", "0:v:0", "-map", "1:a:0"]
-                    cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc",
-                            "-movflags", "+faststart", str(final)]
+                expected = float(info.get("duration") or 0)
+                if _is_direct_mp4(info):
+                    await _report(progress, f"downloading from {info.get('server', 'cdn')} "
+                                            f"(single file)")
+                    await asyncio.to_thread(_download_mp4, info["url"], info["referer"],
+                                            final, expected)
+                    want_audio = True
+                    if not _complete(final, expected, want_audio):
+                        got = probe_duration(str(final))
+                        raise RuntimeError(
+                            f"incomplete download ({got or 0:.0f}s of "
+                            f"{expected or 0:.0f}s)")
                 else:
-                    vdir = seg_root / f"{seg_key(streams['video'])}_video"
-                    count = await _fetch_segments(vmeta["segments"], vdir, info["referer"],
-                                                  progress, "video")
-                    vts = seg_root / "video.ts"
-                    await asyncio.to_thread(_concat_segments, vdir, count, vts)
-                    shutil.rmtree(vdir, ignore_errors=True)
-                    vdur = probe_duration(str(vts)) or 0.0
-                    if expected and vdur < expected - 5:
-                        raise RuntimeError(f"video stream ends at {vdur:.0f}s "
-                                           f"of {expected:.0f}s")
+                    streams = await asyncio.to_thread(pick_streams, info["url"], h,
+                                                      info["referer"], audio)
+                    expected = float(streams.get("duration") or 0)
+                    # A video job must always end up with sound: if the chosen variant has
+                    # no audio rendition we retry instead of silently delivering a mute file.
+                    want_audio = True
+                    await _report(progress, f"downloading from {info.get('server', 'cdn')} "
+                                            f"at {QUALITIES[quality]}")
 
-                    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(vts)]
-                    if ameta and ameta["segments"]:
-                        adir = seg_root / f"{seg_key(streams['audio'])}_audio"
-                        acount = await _fetch_segments(ameta["segments"], adir,
-                                                       info["referer"], progress, "audio")
-                        ats = seg_root / "audio.ts"
-                        await asyncio.to_thread(_concat_segments, adir, acount, ats)
-                        shutil.rmtree(adir, ignore_errors=True)
-                        adur = probe_duration(str(ats)) or 0.0
-                        if expected and adur < expected - 5:
-                            raise RuntimeError(f"audio stream ends at {adur:.0f}s "
-                                               f"of {expected:.0f}s")
-                        cmd += ["-i", str(ats), "-map", "0:v:0", "-map", "1:a:0",
-                                "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                    seg_root = outdir / "segments"
+                    vmeta = await asyncio.to_thread(media_playlist, streams["video"], info["referer"])
+                    ameta = None
+                    if streams.get("audio"):
+                        ameta = await asyncio.to_thread(media_playlist, streams["audio"],
+                                                        info["referer"])
+
+                    hdr = (f"Referer: {info['referer']}\r\nOrigin: https://megaplay.buzz\r\n"
+                           "Accept-Language: en-US,en;q=0.9\r\n")
+                    src = ["-user_agent", UA, "-headers", hdr,
+                           "-reconnect", "1", "-reconnect_streamed", "1",
+                           "-reconnect_delay_max", "10", *hls_flags()]
+
+                    if vmeta["init"] or (ameta and ameta["init"]) or not vmeta["segments"]:
+                        # Fragmented or unusual playlist: let ffmpeg stream it directly.
+                        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                               *src, "-i", streams["video"]]
+                        if streams.get("audio"):
+                            cmd += [*src, "-i", streams["audio"],
+                                    "-map", "0:v:0", "-map", "1:a:0"]
+                        else:
+                            # No separate audio rendition: the variant carries its
+                            # own audio, so keep it (0:a:0? is optional).
+                            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+                        cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc",
                                 "-movflags", "+faststart", str(final)]
                     else:
-                        cmd += ["-map", "0:v:0", "-c", "copy",
-                                "-movflags", "+faststart", str(final)]
+                        vdir = seg_root / f"{seg_key(streams['video'])}_video"
+                        count = await _fetch_segments(vmeta["segments"], vdir, info["referer"],
+                                                      progress, "video")
+                        vts = seg_root / "video.ts"
+                        await asyncio.to_thread(_concat_segments, vdir, count, vts)
+                        shutil.rmtree(vdir, ignore_errors=True)
+                        vdur = probe_duration(str(vts)) or 0.0
+                        if expected and vdur < expected - 5:
+                            raise RuntimeError(f"video stream ends at {vdur:.0f}s "
+                                               f"of {expected:.0f}s")
 
-                try:
-                    await _run(cmd)
-                except Exception as exc:
-                    last = exc
-                    log.warning("ffmpeg failed on attempt %s: %s", attempt, exc)
-                    _rm(final)
-                    continue
+                        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(vts)]
+                        if ameta and ameta["segments"]:
+                            adir = seg_root / f"{seg_key(streams['audio'])}_audio"
+                            acount = await _fetch_segments(ameta["segments"], adir,
+                                                           info["referer"], progress, "audio")
+                            ats = seg_root / "audio.ts"
+                            await asyncio.to_thread(_concat_segments, adir, acount, ats)
+                            shutil.rmtree(adir, ignore_errors=True)
+                            adur = probe_duration(str(ats)) or 0.0
+                            if expected and adur < expected - 5:
+                                raise RuntimeError(f"audio stream ends at {adur:.0f}s "
+                                                   f"of {expected:.0f}s")
+                            cmd += ["-i", str(ats), "-map", "0:v:0", "-map", "1:a:0",
+                                    "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                                    "-movflags", "+faststart", str(final)]
+                        else:
+                            # The variant carries its own audio; keep it when present.
+                            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                                    "-movflags", "+faststart", str(final)]
+
+                    try:
+                        await _run(cmd)
+                    except Exception as exc:
+                        last = exc
+                        log.warning("ffmpeg failed on attempt %s: %s", attempt, exc)
+                        _rm(final)
+                        continue
 
                 if not _complete(final, expected, want_audio):
                     got = probe_duration(str(final))
@@ -550,6 +599,11 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                        f"audio={'yes' if audio_ok else 'no'})")
 
                 sub_path = await _subtitle(info.get("subtitles") or [], final)
+                if not sub_path and str(slug).startswith("mk:"):
+                    await _report(progress, "fetching English subtitle")
+                    extra = await asyncio.to_thread(_anikoto_subs, anime_title,
+                                                    episode, audio)
+                    sub_path = await _subtitle(extra, final)
                 soft = False
                 if sub_path:
                     soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
@@ -571,7 +625,8 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
         if audio == "sub":
             try:
                 await _report(progress, "trying a second downloader")
-                finfo = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
+                finfo = await asyncio.to_thread(_resolve_info, anime_title, slug,
+                                                episode, audio)
                 fstreams = await asyncio.to_thread(pick_streams, finfo["url"], h,
                                                    finfo["referer"], audio)
                 await _run([sys.executable, "-m", "yt_dlp", "-f",
@@ -601,6 +656,80 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
         raise RuntimeError(f"download failed after 3 tries: {last}")
 
 
+def _anikoto_match(anime_title: str, episode: int, audio: str):
+    """Find the same show/episode on Anikoto; used when another source cannot play."""
+    from .sources import anikoto
+    want = re.sub(r"[^a-z0-9]+", " ", (anime_title or "").lower()).strip()
+    if not want:
+        return None
+    for query in (anime_title, re.sub(r"^the\s+", "", anime_title, flags=re.I)):
+        try:
+            results = anikoto.search(query)
+        except Exception:
+            continue
+        for result in results[:8]:
+            title = re.sub(r"[^a-z0-9]+", " ",
+                           (result.get("title") or "").lower()).strip()
+            if title != want and want not in title and title not in want:
+                continue
+            try:
+                meta = anikoto.anime_meta(result["slug"])
+                nums = [e["num"] for e in anikoto.episodes(meta["ani_id"])
+                        if e.get(audio)]
+                if episode not in nums:
+                    continue
+                return result["slug"]
+            except Exception:
+                continue
+    return None
+
+
+def _resolve_info(anime_title: str, slug: str, episode: int, audio: str,
+                  skip: str | None = None) -> dict:
+    """Resolve on MKissa, then fall back to Anikoto for the same episode."""
+    if str(slug).startswith("mk:"):
+        try:
+            return mkissa.resolve(slug, episode, audio, skip)
+        except Exception as exc:
+            log.warning("mkissa resolve failed (%s); trying anikoto", exc)
+        alt = _anikoto_match(anime_title, episode, audio)
+        if not alt:
+            raise RuntimeError(f"no playable source for episode {episode}")
+        info = anikoto_native.resolve(alt, episode, audio, skip)
+        info["fallback_slug"] = alt
+        return info
+    return anikoto_native.resolve(slug, episode, audio, skip)
+
+
+def _anikoto_subs(anime_title: str, episode: int, audio: str) -> list[str]:
+    """English subtitle URLs from Anikoto (MKissa ships no subtitle tracks)."""
+    from .sources import anikoto
+    for query in (anime_title, re.sub(r"^the\s+", "", anime_title or "", flags=re.I)):
+        try:
+            results = anikoto.search(query)
+        except Exception:
+            continue
+        want = re.sub(r"[^a-z0-9]+", " ",
+                      (anime_title or "").lower()).strip()
+        for result in results[:8]:
+            title = re.sub(r"[^a-z0-9]+", " ",
+                           (result.get("title") or "").lower()).strip()
+            if want and title != want and want not in title and title not in want:
+                continue
+            try:
+                meta = anikoto.anime_meta(result["slug"])
+                nums = [e["num"] for e in anikoto.episodes(meta["ani_id"])
+                        if e.get(audio)]
+                if episode not in nums:
+                    continue
+                info = anikoto_native.resolve(result["slug"], episode, audio)
+                if info.get("subtitles"):
+                    return info["subtitles"]
+            except Exception:
+                continue
+    return []
+
+
 async def download_subtitles(anime_title: str, slug: str, episode: int, audio: str,
                              job_id: int, progress=None) -> dict:
     """Fetch only the English subtitle of one episode, converted to SRT."""
@@ -617,8 +746,14 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
                 await asyncio.sleep(3 * attempt)
             try:
                 await _report(progress, "fetching subtitles")
-                info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
-                urls = info.get("subtitles") or []
+                if str(slug).startswith("mk:"):
+                    # MKissa does not ship subtitle tracks; use Anikoto's English
+                    # subtitle for the same title/episode.
+                    urls = await asyncio.to_thread(_anikoto_subs, anime_title,
+                                                   episode, audio)
+                else:
+                    info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
+                    urls = info.get("subtitles") or []
                 if not urls:
                     raise RuntimeError("this episode has no English subtitle track")
                 path = await _subtitle(urls, target)
@@ -712,26 +847,41 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
             "quality": f"{h}p", "audio": "unknown"}
 
 
-def split_for_telegram(path: str, max_mb: int = 40, max_parts: int = 40) -> list[str]:
+def split_for_telegram(path: str, max_mb: int = 48, max_parts: int = 40) -> list[str]:
+    """Cut a file into parts ffmpeg can copy without re-encoding.
+
+    ffmpeg only cuts on keyframes, so a part can come out noticeably bigger
+    than its target slice. After splitting we measure every part and split
+    again with more slices if any of them is over the Telegram limit.
+    """
     src = Path(path)
     size_mb = src.stat().st_size / 1048576
     if size_mb <= max_mb:
         return [str(src)]
-    # One part per 45 MB slice, otherwise a big 720p file would produce parts
-    # larger than Telegram accepts and every upload would fail.
-    n = max(1, min(max_parts, int(-(-size_mb // max_mb))))
-    seg_dir = src.parent / f"parts_{src.stem}"
-    shutil.rmtree(seg_dir, ignore_errors=True)
-    seg_dir.mkdir(exist_ok=True)
     total = probe_duration(str(src)) or 1440.0
-    chunk = total / n
-    pattern = str(seg_dir / f"{safe_name(src.stem)}_part%02d{src.suffix}")
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", str(src), "-c", "copy", "-map", "0",
-         "-f", "segment", "-segment_time", f"{chunk:.3f}",
-         "-reset_timestamps", "1", pattern],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    return sorted(str(p) for p in seg_dir.glob(f"*{src.suffix}"))
+    seg_dir = src.parent / f"parts_{src.stem}"
+    target = max_mb * 0.7  # aim low: keyframe alignment adds size
+
+    parts: list[Path] = []
+    for _ in range(4):
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        seg_dir.mkdir(exist_ok=True)
+        n = max(1, min(max_parts, int(-(-size_mb // target))))
+        pattern = str(seg_dir / f"{safe_name(src.stem)}_part%02d{src.suffix}")
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-c", "copy", "-map", "0",
+             "-f", "segment", "-segment_time", f"{total / n:.3f}",
+             "-reset_timestamps", "1", pattern],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        parts = sorted(seg_dir.glob(f"*{src.suffix}"))
+        if not parts:
+            break
+        biggest = max(p.stat().st_size for p in parts) / 1048576
+        if biggest <= max_mb or n >= max_parts:
+            break
+        # Too big: more slices, and let the next pass aim under the limit.
+        target = max(10.0, target * (max_mb / biggest) * 0.9)
+    return [str(p) for p in parts]
 
 
 def cleanup_job_dir(job_id) -> None:

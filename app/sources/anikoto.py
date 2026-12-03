@@ -22,15 +22,34 @@ def _client(timeout=25):
 
 
 def _hosts() -> list[str]:
-    """Cached working mirror first, then every known mirror as fallback."""
+    """Cached working mirror first, then every other known mirror."""
     out = []
     cached = db.cache_get("anikoto:host", ttl=3600)
-    if cached:
+    if cached and not db.cache_get(f"anikoto:dead:{cached}", ttl=3600):
         out.append(cached)
     for h in SITE_HOSTS:
-        if h not in out:
-            out.append(h)
+        if h in out or db.cache_get(f"anikoto:dead:{h}", ttl=3600):
+            continue
+        out.append(h)
+    if not out:
+        out = list(SITE_HOSTS)
     return out
+
+
+# Some retired mirrors answer 200 with a parked/redirect page instead of the site.
+# Returning that HTML would look like "search found nothing", so treat it as dead.
+_DEAD_MARKERS = ("this domain is for sale", "domain for sale",
+                 "just a moment", "enable javascript and cookies")
+_SITE_MARKERS = ("anikoto", "aniwatch", "anikotoapi")
+
+
+def looks_like_site(html: str) -> bool:
+    low = (html or "").lower()
+    if not low:
+        return False
+    if any(m in low for m in _DEAD_MARKERS):
+        return False
+    return any(m in low for m in _SITE_MARKERS)
 
 
 def _request(path: str, params=None, ajax: bool = False, timeout: int = 25,
@@ -45,9 +64,13 @@ def _request(path: str, params=None, ajax: bool = False, timeout: int = 25,
                 if r.status_code >= 500:
                     raise SourceError(f"{host} returned {r.status_code}")
                 r.raise_for_status()
-                if host != db.cache_get("anikoto:host", ttl=3600):
+                if not expect_json and not looks_like_site(r.text):
+                    db.cache_set(f"anikoto:dead:{host}", "1")
+                    raise SourceError(f"{host} is not serving the site")
+                data = r.json() if expect_json else r.text
+                if db.cache_get("anikoto:host", ttl=3600) != host:
                     db.cache_set("anikoto:host", host)
-                return r.json() if expect_json else r.text
+                return data
         except Exception as exc:
             last = exc
             continue
@@ -56,15 +79,18 @@ def _request(path: str, params=None, ajax: bool = False, timeout: int = 25,
 
 def live_host() -> str:
     cached = db.cache_get("anikoto:host", ttl=3600)
-    if cached:
+    if cached and not db.cache_get(f"anikoto:dead:{cached}", ttl=3600):
         return cached
     for host in SITE_HOSTS:
+        if db.cache_get(f"anikoto:dead:{host}", ttl=3600):
+            continue
         try:
             with _client(10) as c:
                 r = c.get(host)
-                if r.status_code == 200:
+                if r.status_code == 200 and looks_like_site(r.text):
                     db.cache_set("anikoto:host", host)
                     return host
+                db.cache_set(f"anikoto:dead:{host}", "1")
         except Exception:
             continue
     raise SourceError("no anikoto mirror reachable")
@@ -74,8 +100,16 @@ def search(query: str, page: int = 1) -> list[dict]:
     html = _request("/filter", params={"keyword": query, "page": page})
     if 'id="list-items"' not in html:
         html = _request("/search", params={"keyword": query})
-    out = []
-    for block in re.split(r'<div class="item\s*">', html)[1:]:
+    out = _parse_results(html, exclude=query)
+    return out
+
+
+def _parse_results(html: str, exclude: str = "") -> list[dict]:
+    """Parse result cards; keep exact title hits even if the site ranks them low."""
+    blocks = re.split(r'<div class="item\s*">', html)[1:]
+    parsed = []
+    want = _title_key(exclude)
+    for block in blocks:
         slug_m = re.search(r'/watch/([^"/?]+)', block)
         if not slug_m:
             continue
@@ -90,13 +124,29 @@ def search(query: str, page: int = 1) -> list[dict]:
         dub_n = _first(block, r'class="ep-status dub"[^>]*><span>\s*(\d+)')
         if not title:
             continue
-        out.append({
+        parsed.append({
             "slug": slug, "title": title, "poster": poster, "type": typ,
             "ani_id": ani_id, "sub": bool(sub_n), "dub": bool(dub_n),
         })
-        if len(out) >= 24:
+        if len(parsed) >= 40:
             break
-    return out
+    if want:
+        # Put exact and prefix matches on top; the rest keep the site order.
+        def rank(item):
+            got = _title_key(item["title"])
+            if got == want:
+                return 0
+            if got.startswith(want):
+                return 1
+            if want in got:
+                return 2
+            return 3
+        parsed.sort(key=rank)
+    return parsed[:24]
+
+
+def _title_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
 def _first(text, pat):

@@ -1,9 +1,10 @@
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
-from ..config import GITHUB_TOKEN, GITHUB_REPO
+from ..config import GITHUB_TOKEN, GITHUB_REPO, PUBLIC_URL
 
 API = "https://api.github.com"
 
@@ -100,16 +101,58 @@ def _delete_asset(full: str, asset_id: int) -> None:
         pass
 
 
+def _proxy_link(full: str, asset_id: int, filename: str) -> str:
+    """A link that downloads the asset with the exact name the user asked for.
+
+    GitHub rewrites spaces in release asset names to dots and always sends that
+    dotted name in Content-Disposition. Our own /d/ endpoint streams the same
+    bytes but sets the pretty name, so one link still delivers one complete file.
+    """
+    if not (PUBLIC_URL and asset_id and filename):
+        return ""
+    return f"{PUBLIC_URL}/d/{full}/{asset_id}/{quote(filename, safe='')}"
+
+
+def _set_label(full: str, asset_id: int, label: str) -> None:
+    """The asset name cannot contain spaces, but the release label can."""
+    if not label:
+        return
+    try:
+        requests.patch(f"{API}/repos/{full}/releases/assets/{asset_id}",
+                       headers=_headers(), json={"label": label}, timeout=30)
+    except Exception:
+        pass
+
+
+def _result(full: str, rel: dict, asset: dict, size: int, filename: str) -> dict:
+    asset_id = int(asset.get("id") or 0)
+    return {
+        "link": asset.get("browser_download_url"),
+        "proxy_link": _proxy_link(full, asset_id, filename),
+        "page": rel.get("html_url"),
+        "size": int(asset.get("size") or size),
+        "asset_id": asset_id,
+        "repo": full,
+        "name": asset.get("name") or "",
+        "label": asset.get("label") or "",
+    }
+
+
 def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
-           progress=None) -> dict:
+           progress=None, label: str = None) -> dict:
     """Upload one file to a GitHub release, tolerating a half-finished retry.
 
     A previous attempt can leave an empty or partial asset behind; GitHub then
     answers 422 already_exists forever. We look the asset up, reuse it when the
     size is right and replace it otherwise.
+
+    GitHub turns spaces in ``asset_name`` into dots. ``label`` keeps the pretty
+    name on the release page and the returned ``proxy_link`` downloads it with
+    spaces intact.
     """
     full = repo or ensure_repo()
     asset_name = asset_name or Path(path).name
+    label = label or asset_name
     tag = tag.replace(" ", "-")[:80]
     size = Path(path).stat().st_size
 
@@ -117,8 +160,8 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
     existing = [a for a in _assets(full, rel["id"]) if a.get("name") == asset_name]
     for asset in existing:
         if int(asset.get("size") or 0) == size and asset.get("state") == "uploaded":
-            return {"link": asset["browser_download_url"],
-                    "page": rel["html_url"], "size": size}
+            _set_label(full, asset["id"], label)
+            return _result(full, rel, asset, size, label)
         _delete_asset(full, asset["id"])
 
     last = None
@@ -139,8 +182,9 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
                 r = None
         if r is not None and r.status_code in (200, 201):
             data = r.json()
-            return {"link": data["browser_download_url"],
-                    "page": rel["html_url"], "size": data.get("size", size)}
+            _set_label(full, data["id"], label)
+            data["label"] = label
+            return _result(full, rel, data, size, label)
         if r is not None and r.status_code in (422, 409):
             # Our own interrupted attempt is in the way: clear it and go again.
             for asset in [a for a in _assets(full, rel["id"])

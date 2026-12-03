@@ -20,7 +20,7 @@ from .config import (
     BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES,
     DAILY_LIMIT_PER_USER, MAX_FILE_MB,
 )
-from .sources import anikoto, anikoto_native
+from .sources import anikoto, anikoto_native, mkissa
 from .sources.anikoto import SourceError
 from .uploaders import drive as gdrive
 from .uploaders import github as gh
@@ -169,6 +169,126 @@ def main_menu(user, lang: str = None) -> InlineKeyboardMarkup:
     ])
 
 
+def back_row(lang: str, target: str, label_fa: str = "🔙 بازگشت",
+             label_en: str = "🔙 Back") -> list:
+    return [InlineKeyboardButton(tr(lang, label_fa, label_en),
+                                 callback_data=target)]
+
+
+def results_kb(lang: str, results) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(r["title"][:58],
+                                  callback_data=f"anime:{r['slug']}")]
+            for r in (results or [])[:12]]
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
+    return kb(rows)
+
+
+def _title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+async def search_all(query: str) -> list[dict]:
+    """Search both catalogs; Anikoto first because it is the most reliable to play."""
+    an, errors = [], []
+    try:
+        an = await asyncio.to_thread(anikoto.search, query)
+    except Exception as exc:
+        log.warning("anikoto search failed: %s", exc)
+        errors.append(exc)
+    mk = []
+    if not mkissa.blocked():
+        try:
+            mk = await asyncio.to_thread(mkissa.search, query)
+        except Exception as exc:
+            log.warning("mkissa search failed: %s", exc)
+            errors.append(exc)
+    out, seen = [], set()
+    for item in an + mk:
+        key = _title_key(item.get("title"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    if not out and errors:
+        # Both catalogs failing is different from "this anime does not exist";
+        # say so instead of showing a misleading "nothing found".
+        raise errors[0]
+    return out[:12]
+
+
+def source_for(slug: str):
+    return mkissa if str(slug).startswith("mk:") else anikoto
+
+
+async def show_results(q, ud, lang):
+    results = ud.get("results") or []
+    if not results:
+        await q.edit_message_text(welcome_text(lang), parse_mode=ParseMode.HTML,
+                                  reply_markup=main_menu(q.from_user, lang))
+        return
+    query = ud.get("query") or ""
+    await q.edit_message_text(
+        tr(lang, f"🔎 نتایج برای «{escape(query)}»:",
+           f"🔎 Results for “{escape(query)}”:"),
+        parse_mode=ParseMode.HTML, reply_markup=results_kb(lang, results))
+
+
+async def show_audio(q, ud, lang):
+    meta = ud.get("meta") or {}
+    eps = ud.get("eps") or []
+    has_sub = any(e.get("sub") for e in eps)
+    has_dub = any(e.get("dub") for e in eps)
+    rows = []
+    if has_sub:
+        rows.append([InlineKeyboardButton(
+            tr(lang, "📝 زیرنویس — صدای ژاپنی + زیرنویس انگلیسی",
+                "📝 Sub — Japanese audio + English subtitles"),
+            callback_data="audio:sub")])
+    if has_dub:
+        rows.append([InlineKeyboardButton(tr(lang, "🎙 دوبله انگلیسی",
+                                            "🎙 English dub"),
+                                          callback_data="audio:dub")])
+    if not rows:
+        await q.edit_message_text(
+            tr(lang, "برای این عنوان قسمت قابل‌پخشی پیدا نشد.",
+               "No playable episodes found for this title."),
+            reply_markup=main_menu(q.from_user, lang))
+        return
+    rows.append(back_row(lang, "back:results", "🔙 نتایج جستجو", "🔙 Search results"))
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
+    cap = tr(lang,
+             f"🎬 <b>{escape(meta.get('title', ''))}</b>\n📺 {len(eps)} قسمت",
+             f"🎬 <b>{escape(meta.get('title', ''))}</b>\n📺 {len(eps)} episodes")
+    if meta.get("desc"):
+        cap += f"\n\n{escape(meta['desc'][:350])}"
+    await q.edit_message_text(cap, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
+
+
+async def show_qualities(q, ud, lang):
+    rows = [[InlineKeyboardButton(f"🎚 {qlabel(lang, k)}", callback_data=f"q:{k}")]
+            for k in QUALITIES]
+    rows.append(back_row(lang, "back:kind", "🔙 نوع فایل", "🔙 File type"))
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
+    await q.edit_message_text(
+        tr(lang, f"قسمت {ud.get('episode')} — کیفیت را انتخاب کن:",
+           f"Episode {ud.get('episode')} — choose the quality:"),
+        reply_markup=kb(rows))
+
+
+async def show_targets(q, ud, lang):
+    rows = [[InlineKeyboardButton(f"📤 {tlabel(lang, k)} — {thint(lang, k)}",
+                                  callback_data=f"to:{k}")]
+            for k in TARGET_LABEL]
+    rows.append(back_row(lang, "back:quality", "🔙 کیفیت", "🔙 Quality"))
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
+    await q.edit_message_text(tr(lang, "کجا برایت بفرستم؟", "Where should I send it?"),
+                              reply_markup=kb(rows))
+
+
 def welcome_text(lang: str) -> str:
     if is_en(lang):
         return (
@@ -176,7 +296,7 @@ def welcome_text(lang: str) -> str:
             "Search for a show, pick the <b>subbed</b> or <b>dubbed</b> version, "
             "choose an episode and quality, then say where to send it:\n\n"
             "📥 <b>Telegram</b> — the file right in this chat (up to 50 MB; bigger "
-            "episodes as one complete Drive link)\n"
+            "episodes arrive as complete lossless parts)\n"
             "☁️ <b>Google Drive</b> — one single-file download link\n"
             "🐙 <b>GitHub</b> — a permanent archive\n\n"
             "Files are delivered without re-encoding, with the English subtitle "
@@ -186,8 +306,8 @@ def welcome_text(lang: str) -> str:
         "🎌 <b>ربات دانلود انیمه</b>\n\n"
         "یک انیمه را جستجو کن، نسخه‌ی <b>زیرنویس</b> یا <b>دوبله</b> را انتخاب کن، "
         "قسمت و کیفیت را بزن و بگو کجا برایت بفرستم:\n\n"
-        "📥 <b>تلگرام</b> — فایل مستقیم در چت (تا ۵۰ مگابایت؛ بزرگ‌تر به‌صورت یک "
-        "لینک کامل از گوگل درایو)\n"
+        "📥 <b>تلگرام</b> — فایل مستقیم در چت (تا ۵۰ مگابایت؛ بزرگ‌تر به‌صورت "
+        "بخش‌های کامل و بدون افت کیفیت)\n"
         "☁️ <b>گوگل درایو</b> — یک لینک تک‌فایل\n"
         "🐙 <b>گیت‌هاب</b> — آرشیو همیشگی\n\n"
         "همه‌ی فایل‌ها بدون کدگذاری مجدد و با کیفیت اصلی آماده می‌شوند و "
@@ -217,9 +337,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "7️⃣ Pick a target and press Start\n\n"
             "<b>About Telegram</b>\n"
             "Telegram does not let bots upload more than 50 MB. Files up to 50 MB "
-            "arrive right in this chat; bigger episodes are put on Google Drive and "
-            "you get one complete download link (no parts), with the English "
-            "subtitle inside the file.\n\n"
+            "arrive right in this chat; bigger episodes arrive as complete "
+            "lossless parts, and each part says which part it is. Nothing is "
+            "re-encoded and no scene is cut out. For one single file, pick Google "
+            "Drive or GitHub.\n\n"
             "<b>Commands</b>\n"
             "/start — main menu\n"
             "/history — recent downloads\n"
@@ -240,9 +361,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "7️⃣ مقصد را انتخاب کن و «شروع» را بزن\n\n"
             "<b>نکته‌ی مهم درباره‌ی تلگرام</b>\n"
             "تلگرام به ربات‌ها اجازه نمی‌دهد فایل بیشتر از ۵۰ مگابایت آپلود کنند. "
-            "فایل‌های تا ۵۰ مگابایت مستقیم در چت می‌آیند؛ قسمت‌های بزرگ‌تر روی "
-            "گوگل درایو گذاشته می‌شوند و <b>یک لینک کامل</b> (بدون بخش‌بندی) "
-            "می‌گیری. زیرنویس انگلیسی هم داخل خود فایل است.\n\n"
+            "فایل‌های تا ۵۰ مگابایت مستقیم در چت می‌آیند؛ قسمت‌های بزرگ‌تر به‌صورت "
+            "<b>بخش‌های کامل و بدون افت کیفیت</b> فرستاده می‌شوند و روی هر بخش نوشته "
+            "شده کدام قسمت از چند قسمت است. هیچ صحنه‌ای حذف یا دوباره کدگذاری "
+            "نمی‌شود. اگر <b>یک فایل یکپارچه</b> می‌خواهی، مقصد گوگل درایو یا "
+            "گیت‌هاب را انتخاب کن.\n\n"
             "<b>دستورها</b>\n"
             "/start — منوی اصلی\n"
             "/history — دانلودهای اخیر\n"
@@ -518,28 +641,31 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud["mode"] = "search"
         await q.edit_message_text(
             tr(lang, "🔎 نام انیمه را بفرست. (انگلیسی نتیجه‌ی بهتری می‌دهد)",
-                "🔎 Send the anime name (English works best)."))
+                "🔎 Send the anime name (English works best)."),
+            reply_markup=kb([back_row(lang, "menu", "🏠 منو", "🏠 Menu")]))
         return
 
     if data == "direct":
         ud["mode"] = "direct"
         await q.edit_message_text(
             tr(lang, "🔗 لینک مستقیم ویدیو یا m3u8 را بفرست.",
-                "🔗 Send a direct video or m3u8 link."))
+                "🔗 Send a direct video or m3u8 link."),
+            reply_markup=kb([back_row(lang, "menu", "🏠 منو", "🏠 Menu")]))
         return
 
     if data == "help":
         await q.edit_message_text(
             tr(lang,
                "برای شروع «جستجوی انیمه» را بزن، بعد نسخه، قسمت، کیفیت و مقصد را "
-               "انتخاب کن.\n\n📥 تلگرام: تا ۵۰ مگابایت در چت؛ بزرگ‌تر یک لینک کامل "
-               "از گوگل درایو\n☁️ گوگل درایو: یک لینک تک‌فایل\n🐙 گیت‌هاب: لینک "
-               "آرشیو\n\nزیرنویس انگلیسی در همه‌ی حالت‌ها داخل خود فایل (softsub) است.",
+               "انتخاب کن.\n\n📥 تلگرام: تا ۵۰ مگابایت در چت؛ بزرگ‌تر به‌صورت بخش‌های "
+               "کامل و بدون افت کیفیت\n☁️ گوگل درایو: یک لینک تک‌فایل\n🐙 گیت‌هاب: "
+               "لینک آرشیو با نام کامل فارسی/انگلیسی\n\nزیرنویس انگلیسی در همه‌ی "
+               "حالت‌ها داخل خود فایل (softsub) است.",
                "Press “Search anime”, then pick version, episode, quality and "
-               "target.\n\n📥 Telegram: up to 50 MB in the chat; bigger episodes "
-               "arrive as one complete Drive link\n☁️ Google Drive: one single-file "
-               "link\n🐙 GitHub: archive link\n\nThe English subtitle is embedded "
-               "in the file (softsub)."),
+               "target.\n\n📥 Telegram: up to 50 MB in the chat; bigger episodes as "
+               "complete lossless parts\n☁️ Google Drive: one single-file link\n"
+               "🐙 GitHub: archive link with the full file name\n\nThe English "
+               "subtitle is embedded in the file (softsub)."),
             parse_mode=ParseMode.HTML, reply_markup=main_menu(update.effective_user, lang))
         return
 
@@ -604,8 +730,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(tr(lang, "⏳ در حال دریافت قسمت‌ها...",
                                      "⏳ Loading episodes..."))
         try:
-            meta = await asyncio.to_thread(anikoto.anime_meta, slug)
-            eps = await asyncio.to_thread(anikoto.episodes, meta["ani_id"])
+            src = source_for(slug)
+            meta = await asyncio.to_thread(src.anime_meta, slug)
+            eps = await asyncio.to_thread(src.episodes, meta["ani_id"])
         except Exception as exc:
             await q.edit_message_text(
                 tr(lang, f"دریافت این عنوان ممکن نشد:\n{str(exc)[:120]}",
@@ -614,31 +741,46 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         ud["meta"] = meta
         ud["eps"] = eps
-        has_sub = any(e["sub"] for e in eps)
-        has_dub = any(e["dub"] for e in eps)
-        rows = []
-        if has_sub:
-            rows.append([InlineKeyboardButton(
-                tr(lang, "📝 زیرنویس — صدای ژاپنی + زیرنویس انگلیسی",
-                    "📝 Sub — Japanese audio + English subtitles"),
-                callback_data="audio:sub")])
-        if has_dub:
-            rows.append([InlineKeyboardButton(tr(lang, "🎙 دوبله انگلیسی",
-                                                "🎙 English dub"), callback_data="audio:dub")])
-        if not rows:
-            await q.edit_message_text(
-                tr(lang, "برای این عنوان قسمت قابل‌پخشی پیدا نشد.",
-                    "No playable episodes found for this title."),
-                reply_markup=main_menu(update.effective_user, lang))
+        await show_audio(q, ud, lang)
+        return
+
+    if data == "back:results":
+        await show_results(q, ud, lang)
+        return
+
+    if data == "back:audio":
+        if not ud.get("meta"):
+            await q.edit_message_text(welcome_text(lang), parse_mode=ParseMode.HTML,
+                                      reply_markup=main_menu(update.effective_user, lang))
             return
-        rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
-                                          callback_data="menu")])
-        cap = tr(lang,
-                 f"🎬 <b>{escape(meta['title'])}</b>\n📺 {len(eps)} قسمت",
-                 f"🎬 <b>{escape(meta['title'])}</b>\n📺 {len(eps)} episodes")
-        if meta.get("desc"):
-            cap += f"\n\n{escape(meta['desc'][:350])}"
-        await q.edit_message_text(cap, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
+        await show_audio(q, ud, lang)
+        return
+
+    if data == "back:eps":
+        nums = ud.get("ep_list") or []
+        if not nums:
+            await show_audio(q, ud, lang)
+            return
+        try:
+            idx = nums.index(int(ud.get("episode") or nums[0]))
+        except ValueError:
+            idx = 0
+        await show_episodes(q, ud, idx // 24)
+        return
+
+    if data == "back:kind":
+        await ask_kind(q, ud)
+        return
+
+    if data == "back:quality":
+        await show_qualities(q, ud, lang)
+        return
+
+    if data == "back:target":
+        if ud.get("kind") == "srt":
+            await ask_kind(q, ud)
+        else:
+            await show_targets(q, ud, lang)
         return
 
     if data.startswith("audio:"):
@@ -671,14 +813,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "kind:video":
         ud["kind"] = "video"
-        rows = [[InlineKeyboardButton(f"🎚 {qlabel(lang, k)}", callback_data=f"q:{k}")]
-                for k in QUALITIES]
-        rows.append([InlineKeyboardButton(tr(lang, "🔙 بازگشت", "🔙 Back"),
-                                          callback_data=f"ep:{ud.get('episode', 1)}")])
-        await q.edit_message_text(
-            tr(lang, f"قسمت {ud.get('episode')} — کیفیت را انتخاب کن:",
-               f"Episode {ud.get('episode')} — choose the quality:"),
-            reply_markup=kb(rows))
+        await show_qualities(q, ud, lang)
         return
 
     if data == "kind:srt":
@@ -691,13 +826,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("q:"):
         ud["kind"] = "video"
         ud["quality"] = data.split(":")[1]
-        rows = [[InlineKeyboardButton(f"📤 {tlabel(lang, k)} — {thint(lang, k)}",
-                                      callback_data=f"to:{k}")]
-                for k in TARGET_LABEL]
-        rows.append([InlineKeyboardButton(tr(lang, "🔙 بازگشت", "🔙 Back"),
-                                          callback_data="kind:video")])
-        await q.edit_message_text(tr(lang, "کجا برایت بفرستم؟", "Where should I send it?"),
-                                  reply_markup=kb(rows))
+        await show_targets(q, ud, lang)
         return
 
     if data.startswith("to:"):
@@ -706,7 +835,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "edit:back":
-        await ask_kind(q, ud)
+        if ud.get("kind") == "srt":
+            await ask_kind(q, ud)
+        else:
+            await show_targets(q, ud, lang)
         return
 
     if data == "go":
@@ -738,8 +870,8 @@ async def ask_kind(q, ud):
                               callback_data="kind:video")],
         [InlineKeyboardButton(tr(lang, "📝 فقط زیرنویس (.srt)", "📝 Subtitles only (.srt)"),
                               callback_data="kind:srt")],
-        [InlineKeyboardButton(tr(lang, "🔙 انتخاب قسمت دیگر", "🔙 Another episode"),
-                              callback_data="eppage:0")],
+        [InlineKeyboardButton(tr(lang, "🔙 بازگشت به قسمت‌ها", "🔙 Back to episodes"),
+                              callback_data="back:eps")],
     ]
     await q.edit_message_text(
         tr(lang, f"قسمت {ud.get('episode')} — چه چیزی می‌خواهی؟",
@@ -784,7 +916,10 @@ async def show_episodes(q, ud, page: int):
     if page < pages - 1:
         nav.append(InlineKeyboardButton("▶️", callback_data=f"eppage:{page+1}"))
     rows.append(nav)
-    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"), callback_data="menu")])
+    rows.append([InlineKeyboardButton(tr(lang, "🔙 صدا / نسخه", "🔙 Audio / version"),
+                                      callback_data="back:audio"),
+                 InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
     meta = ud.get("meta", {})
     await q.edit_message_text(
         f"<b>{escape(meta.get('title', ''))}</b> — "
@@ -820,9 +955,14 @@ async def confirm(q, ud):
                         "subtitle is embedded as a soft track."))
     await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
                               reply_markup=kb([
-                                  [InlineKeyboardButton("🚀 شروع دانلود", callback_data="go")],
-                                  [InlineKeyboardButton("✏️ تغییر انتخاب", callback_data="edit:back")],
-                                  [InlineKeyboardButton("🏠 منو", callback_data="menu")],
+                                  [InlineKeyboardButton(
+                                      tr(lang, "🚀 شروع دانلود", "🚀 Start download"),
+                                      callback_data="go")],
+                                  [InlineKeyboardButton(
+                                      tr(lang, "✏️ تغییر انتخاب", "✏️ Change selection"),
+                                      callback_data="edit:back")],
+                                  [InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                                        callback_data="menu")],
                               ]))
 
 
@@ -845,6 +985,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        "title": tr(lang, "لینک مستقیم", "Direct link")})
             rows = [[InlineKeyboardButton(f"🎚 {qlabel(lang, k)}", callback_data=f"dq:{k}")]
                     for k in QUALITIES]
+            rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                              callback_data="menu")])
             await update.message.reply_text(
                 tr(lang, "🔗 لینک شناسایی شد. کیفیت را انتخاب کن:",
                     "🔗 Link detected. Choose the quality:"),
@@ -858,7 +1000,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.chat.send_action(ChatAction.TYPING)
     try:
-        results = await asyncio.to_thread(anikoto.search, text)
+        results = await search_all(text)
     except Exception as exc:
         await update.message.reply_text(
             tr(lang, f"جستجو ناموفق بود:\n{str(exc)[:150]}",
@@ -873,6 +1015,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in results[:12]:
         rows.append([InlineKeyboardButton(r["title"][:58], callback_data=f"anime:{r['slug']}")])
     rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"), callback_data="menu")])
+    ud["results"] = results[:12]
+    ud["query"] = text
     await update.message.reply_text(
         tr(lang, f"🔎 نتایج برای «{escape(text)}»:", f"🔎 Results for “{escape(text)}”:"),
         parse_mode=ParseMode.HTML, reply_markup=kb(rows))
@@ -893,6 +1037,7 @@ async def on_direct_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = [[InlineKeyboardButton(f"📤 {tlabel(lang, k)} — {thint(lang, k)}",
                                   callback_data=f"to:{k}")]
             for k in TARGET_LABEL]
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"), callback_data="menu")])
     await q.edit_message_text(tr(lang, "کجا برایت بفرستم؟", "Where should I send it?"),
                               reply_markup=kb(rows))
 
@@ -1195,9 +1340,6 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
         if info.get("acodec") == "":
             lines.append(tr(lang, "⚠️ بدون صدا", "⚠️ No audio"))
         delivered = tlabel(lang, target)
-        if res.get("fallback_link") and target == "telegram":
-            delivered = tr(lang, "تلگرام (لینک گوگل درایو)",
-                           "Telegram (Google Drive link)")
         if parts and parts > 1:
             delivered += tr(lang, f" — {parts} بخش", f" — {parts} parts")
         lines.append(f"📤 {delivered}")
@@ -1214,10 +1356,12 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
             lines.append("")
             lines.append(tr(
                 lang,
-                "ℹ️ تلگرام برای ربات‌ها سقف ۵۰ مگابایت دارد؛ برای فایل یکپارچه "
-                "مقصد «گوگل درایو» را انتخاب کن (یک لینک، بدون بخش‌بندی).",
-                "ℹ️ Telegram caps bot uploads at 50 MB. For one complete file pick "
-                "Google Drive — a single link, no splitting."))
+                "ℹ️ تلگرام برای ربات‌ها سقف ۵۰ مگابایت دارد؛ این قسمت بدون افت کیفیت "
+                "به بخش‌های پیوسته تقسیم شد و هیچ صحنه‌ای حذف نشده. برای یک فایل "
+                "یکپارچه، مقصد «گوگل درایو» یا «گیت‌هاب» را انتخاب کن.",
+                "ℹ️ Telegram caps bot uploads at 50 MB, so this episode was split "
+                "into continuous lossless parts; no scene was removed. For one "
+                "single file pick Google Drive or GitHub."))
     if link:
         lines.append("")
         lines.append(tr(lang, f"🔗 <b>لینک دانلود:</b>\n{link}",
@@ -1296,8 +1440,7 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                        "audio": job.get("audio") or "sub"}
             if job.get("target") == "telegram" and job.get("result_link"):
                 res["fallback_link"] = job["result_link"]
-            await view.finish(details_card(res, ud, kind, target=ud.get("target"),
-                                           link=job.get("result_link")),
+            await view.finish(details_card(res, ud, kind, link=job.get("result_link")),
                               markup=kb([[InlineKeyboardButton(
                                   tr(lang, "🎬 قسمت بعدی", "🎬 Next episode"),
                                   callback_data="next")],
@@ -1328,15 +1471,16 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         db.update_job(job_id, uploaded=1, result_link=link)
 
         notes = []
-        if res.get("fallback_link"):
+        if parts and parts > 1:
             notes.append(tr(
                 lang,
-                "ℹ️ این قسمت بیشتر از ۵۰ مگابایت است و تلگرام اجازه‌ی ارسال تک‌فایل "
-                "به ربات را نمی‌دهد؛ همان فایل کامل با یک لینک (بدون بخش‌بندی) "
-                "در همین پیام آمده است.",
-                "ℹ️ This episode is over 50 MB, so Telegram does not let the bot send "
-                "it as one chat file. The same complete file is in this message as "
-                "one link, with no splitting."))
+                "ℹ️ این قسمت از سقف ۵۰ مگابایتی تلگرام بزرگ‌تر بود؛ به بخش‌های پیوسته و "
+                "بدون افت کیفیت تقسیم شد. هیچ صحنه‌ای حذف نشده و برای چسباندن بخش‌ها "
+                "فقط باید پشت سر هم پخش شوند. برای یک فایل یکپارچه، مقصد گوگل درایو "
+                "یا گیت‌هاب را انتخاب کن.",
+                "ℹ️ This episode is over Telegram's 50 MB bot limit, so it was split "
+                "into continuous lossless parts. No scene was removed; play the parts "
+                "in order. For one single file pick Google Drive or GitHub."))
         if kind == "video":
             soft = res.get("softsub")
             if soft is None and res.get("path"):
@@ -1428,13 +1572,22 @@ async def _upload_github(res, meta, ud, edit):
             await edit(f"upload github {pct['v']}")
             await asyncio.sleep(3)
 
-    tag = (f"{meta.get('slug')}-e{int(ud.get('episode') or 1):03d}-"
+    episode = int(ud.get("episode") or 1)
+    tag = (f"{meta.get('slug')}-e{episode:03d}-"
            f"{ud.get('audio', 'sub')}-{ud.get('quality', '720')}p")
+    pretty = downloader.episode_name(
+        meta.get("title", ""), episode, ud.get("audio", "sub"),
+        ud.get("quality", "720")) + (Path(res["path"]).suffix or ".mp4")
     task = asyncio.create_task(ticker())
     try:
-        return await asyncio.to_thread(
-            gh.upload, res["path"], tag,
+        info = await asyncio.to_thread(
+            gh.upload, res["path"], tag, asset_name=pretty, label=pretty,
             progress=lambda p: pct.__setitem__("v", int(p)))
+        # Prefer the /d/ link: GitHub stores the asset with dots, our endpoint
+        # serves the same bytes with the spaced name the user asked for.
+        if info.get("proxy_link"):
+            info["link"] = info["proxy_link"]
+        return info
     finally:
         pct["done"] = True
         task.cancel()
@@ -1479,18 +1632,11 @@ async def send_telegram(bot, chat_id, res, ud, on_part=None):
             if on_part:
                 await on_part("single file failed, sending parts")
 
-    # No user account available: keep the promise of ONE complete file by putting
-    # it on Drive and sending that single link, instead of several chat parts.
-    if path.suffix.lower() in (".mp4", ".mkv"):
-        try:
-            info = await _upload_drive(res, on_part) if on_part else await asyncio.to_thread(
-                gdrive.upload, str(path))
-            if info.get("link"):
-                res["fallback_link"] = info["link"]
-                return 0
-        except Exception as exc:
-            log.warning("Drive fallback for a big Telegram file failed: %s", exc)
-
+    # No user account available. Telegram's cloud Bot API refuses bot uploads
+    # above 50 MB and also refuses to fetch such a file by URL, so the only way
+    # to deliver the complete episode without re-encoding is lossless parts.
+    # (Never silently move a Telegram order to Drive: the user asked for the file
+    # in this chat and would otherwise get a link they did not choose.)
     parts = await asyncio.to_thread(downloader.split_for_telegram, str(path))
     for i, part in enumerate(parts, 1):
         if on_part:
