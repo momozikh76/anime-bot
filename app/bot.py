@@ -238,7 +238,11 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
     context.user_data.pop("login_step", None)
-    await tguser.logout()
+    try:
+        await tguser.logout()
+    except Exception as exc:
+        log.warning("logout failed: %s", exc)
+        db.cache_set("tg_session", "")
     await update.message.reply_text("ارسال تک‌فایل غیرفعال شد؛ از این به بعد فایل‌ها "
                                     "در صورت نیاز چند بخش می‌شوند.")
 
@@ -942,7 +946,8 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
         if parts and parts > 1:
             delivered += f" — {parts} بخش"
         lines.append(f"📤 {delivered}")
-        lines.append("📝 زیرنویس انگلیسی: جداگانه فرستاده شد")
+        lines.append("📝 زیرنویس انگلیسی: جداگانه فرستاده شد" if not note
+                     else "📝 زیرنویس انگلیسی: ارسال نشد")
         if parts and parts > 1:
             lines.append("")
             lines.append("ℹ️ تلگرام برای ربات‌ها سقف ۵۰ مگابایت دارد؛ برای فایل "
