@@ -1255,7 +1255,8 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     import subprocess
     lines = [f"کارهای فعال: {db.active_jobs()}",
-             f"فضای آزاد: {downloader.free_gb():.1f} GB"]
+             f"فضای آزاد: {downloader.free_gb():.1f} GB",
+             f"ارسال تک‌فایل: {'فعال' if tguser.configured() else 'غیرفعال'}"]
     try:
         first = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True,
                                timeout=20).stdout.splitlines()[0]
