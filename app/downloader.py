@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import shutil
@@ -316,6 +317,53 @@ def has_audio(path: str) -> bool:
         return False
 
 
+def describe(path: str) -> dict:
+    """Read the facts a user cares about before opening the file."""
+    info = {"duration": 0.0, "width": 0, "height": 0, "vcodec": "", "acodec": "",
+            "size": 0}
+    try:
+        info["size"] = Path(path).stat().st_size
+    except Exception:
+        pass
+    try:
+        raw = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=90).stdout
+        data = json.loads(raw or "{}")
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+        for s in data.get("streams") or []:
+            if s.get("codec_type") == "video" and not info["vcodec"]:
+                info["vcodec"] = s.get("codec_name") or ""
+                info["width"] = int(s.get("width") or 0)
+                info["height"] = int(s.get("height") or 0)
+            elif s.get("codec_type") == "audio" and not info["acodec"]:
+                info["acodec"] = s.get("codec_name") or ""
+    except Exception:
+        pass
+    return info
+
+
+def make_thumb(path: str, at: float = 6.0) -> str | None:
+    """Grab one frame so the file shows a preview in Telegram."""
+    out = Path(path).with_suffix(".thumb.jpg")
+    if out.exists() and out.stat().st_size > 0:
+        return str(out)
+    for stamp in (at, 1.0, 0.0):
+        try:
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-ss", f"{stamp}", "-i", str(path), "-frames:v", "1",
+                 "-vf", "scale=320:-2", str(out)],
+                capture_output=True, timeout=120)
+        except Exception:
+            continue
+        if out.exists() and out.stat().st_size > 0:
+            return str(out)
+    return None
+
+
 def _complete(path: Path, expected: float = 0.0, want_audio: bool = True) -> bool:
     if not path.exists() or path.stat().st_size < 2_000_000:
         return False
@@ -593,6 +641,7 @@ def split_for_telegram(path: str, max_mb: int = 40, max_parts: int = 40) -> list
     # larger than Telegram accepts and every upload would fail.
     n = max(1, min(max_parts, int(-(-size_mb // max_mb))))
     seg_dir = src.parent / f"parts_{src.stem}"
+    shutil.rmtree(seg_dir, ignore_errors=True)
     seg_dir.mkdir(exist_ok=True)
     total = probe_duration(str(src)) or 1440.0
     chunk = total / n

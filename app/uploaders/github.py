@@ -1,4 +1,4 @@
-import os
+import time
 from pathlib import Path
 
 import requests
@@ -10,6 +10,33 @@ API = "https://api.github.com"
 
 class GithubError(Exception):
     pass
+
+
+class _ProgressFile:
+    """File wrapper so requests reports upload progress for big assets."""
+
+    def __init__(self, fh, total: int, progress):
+        self._fh = fh
+        self._total = total
+        self._sent = 0
+        self._progress = progress
+        self._last = -10
+
+    def read(self, size: int = -1):
+        data = self._fh.read(size)
+        self._sent += len(data)
+        if self._progress and self._total:
+            pct = int(self._sent * 100 / self._total)
+            if pct >= self._last + 5 or pct >= 100:
+                self._last = pct
+                try:
+                    self._progress(pct)
+                except Exception:
+                    pass
+        return data
+
+    def __len__(self):
+        return self._total
 
 
 def _headers():
@@ -43,33 +70,86 @@ def ensure_repo(name: str = None, private: bool = False) -> str:
     return r.json()["full_name"]
 
 
-def upload(path: str, tag: str, asset_name: str = None, repo: str = None) -> dict:
+def _release(full: str, tag: str) -> dict:
+    r = requests.get(f"{API}/repos/{full}/releases/tags/{tag}",
+                     headers=_headers(), timeout=30)
+    if r.status_code == 404:
+        r = requests.post(f"{API}/repos/{full}/releases", headers=_headers(), timeout=60,
+                          json={"tag_name": tag, "name": tag,
+                                "draft": False, "prerelease": False})
+        if r.status_code not in (200, 201):
+            raise GithubError(f"release create failed: {r.status_code} {r.text[:200]}")
+    elif r.status_code != 200:
+        raise GithubError(f"release lookup failed: {r.status_code} {r.text[:200]}")
+    return r.json()
+
+
+def _assets(full: str, release_id: int) -> list[dict]:
+    r = requests.get(f"{API}/repos/{full}/releases/{release_id}/assets",
+                     headers=_headers(), timeout=30)
+    if r.status_code != 200:
+        return []
+    return r.json()
+
+
+def _delete_asset(full: str, asset_id: int) -> None:
+    try:
+        requests.delete(f"{API}/repos/{full}/releases/assets/{asset_id}",
+                        headers=_headers(), timeout=30)
+    except Exception:
+        pass
+
+
+def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
+           progress=None) -> dict:
+    """Upload one file to a GitHub release, tolerating a half-finished retry.
+
+    A previous attempt can leave an empty or partial asset behind; GitHub then
+    answers 422 already_exists forever. We look the asset up, reuse it when the
+    size is right and replace it otherwise.
+    """
     full = repo or ensure_repo()
     asset_name = asset_name or Path(path).name
     tag = tag.replace(" ", "-")[:80]
-
-    rel = requests.get(f"{API}/repos/{full}/releases/tags/{tag}", headers=_headers(), timeout=30)
-    if rel.status_code == 404:
-        rel = requests.post(f"{API}/repos/{full}/releases", headers=_headers(), timeout=60,
-                            json={"tag_name": tag, "name": tag, "draft": False, "prerelease": False})
-        if rel.status_code not in (200, 201):
-            raise GithubError(f"release create failed: {rel.status_code} {rel.text[:200]}")
-    rel = rel.json()
-
-    upload_url = rel["upload_url"].split("{")[0]
     size = Path(path).stat().st_size
-    with open(path, "rb") as fh:
-        r = requests.post(
-            f"{upload_url}?name={requests.utils.quote(asset_name)}",
-            headers={**_headers(), "Content-Type": "application/octet-stream",
-                     "Content-Length": str(size)},
-            data=fh, timeout=60 * 60,
-        )
-    if r.status_code not in (200, 201):
-        raise GithubError(f"asset upload failed: {r.status_code} {r.text[:200]}")
-    data = r.json()
-    return {
-        "link": data["browser_download_url"],
-        "page": rel["html_url"],
-        "size": data.get("size", size),
-    }
+
+    rel = _release(full, tag)
+    existing = [a for a in _assets(full, rel["id"]) if a.get("name") == asset_name]
+    for asset in existing:
+        if int(asset.get("size") or 0) == size and asset.get("state") == "uploaded":
+            return {"link": asset["browser_download_url"],
+                    "page": rel["html_url"], "size": size}
+        _delete_asset(full, asset["id"])
+
+    last = None
+    for attempt in range(1, 4):
+        rel = _release(full, tag)
+        upload_url = rel["upload_url"].split("{")[0]
+        with open(path, "rb") as fh:
+            body = _ProgressFile(fh, size, progress)
+            try:
+                r = requests.post(
+                    f"{upload_url}?name={requests.utils.quote(asset_name)}",
+                    headers={**_headers(), "Content-Type": "application/octet-stream",
+                             "Content-Length": str(size)},
+                    data=body, timeout=(30, 60 * 30),
+                )
+            except Exception as exc:
+                last = exc
+                r = None
+        if r is not None and r.status_code in (200, 201):
+            data = r.json()
+            return {"link": data["browser_download_url"],
+                    "page": rel["html_url"], "size": data.get("size", size)}
+        if r is not None and r.status_code in (422, 409):
+            # Our own interrupted attempt is in the way: clear it and go again.
+            for asset in [a for a in _assets(full, rel["id"])
+                          if a.get("name") == asset_name]:
+                _delete_asset(full, asset["id"])
+            last = GithubError(f"asset upload failed: {r.status_code} {r.text[:160]}")
+        elif r is not None:
+            last = GithubError(f"asset upload failed: {r.status_code} {r.text[:160]}")
+        else:
+            last = GithubError(f"asset upload failed: {last}")
+        time.sleep(4 * attempt)
+    raise last if isinstance(last, Exception) else GithubError(str(last))
