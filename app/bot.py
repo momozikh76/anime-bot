@@ -214,10 +214,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "6️⃣ Pick 480p or 720p\n"
             "7️⃣ Pick a target and press Start\n\n"
             "<b>About Telegram</b>\n"
-            "Telegram does not let bots upload more than 50 MB. Big episodes are "
-            "sent as numbered parts in this chat. If you need one complete file, "
-            "pick <b>Google Drive</b> — it gives a single download link and the "
-            "English subtitle is inside the file.\n\n"
+            "Telegram does not let bots upload more than 50 MB. Files up to 50 MB "
+            "arrive right in this chat; bigger episodes are put on Google Drive and "
+            "you get one complete download link (no parts), with the English "
+            "subtitle inside the file.\n\n"
             "<b>Commands</b>\n"
             "/start — main menu\n"
             "/history — recent downloads\n"
@@ -238,9 +238,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "7️⃣ مقصد را انتخاب کن و «شروع» را بزن\n\n"
             "<b>نکته‌ی مهم درباره‌ی تلگرام</b>\n"
             "تلگرام به ربات‌ها اجازه نمی‌دهد فایل بیشتر از ۵۰ مگابایت آپلود کنند. "
-            "قسمت‌های بزرگ به‌صورت چند بخش شماره‌دار در چت فرستاده می‌شوند. اگر "
-            "فایل <b>یکپارچه</b> می‌خواهی، مقصد <b>گوگل درایو</b> را انتخاب کن؛ "
-            "یک لینک دانلود می‌دهد و زیرنویس انگلیسی هم داخل خود فایل است.\n\n"
+            "فایل‌های تا ۵۰ مگابایت مستقیم در چت می‌آیند؛ قسمت‌های بزرگ‌تر روی "
+            "گوگل درایو گذاشته می‌شوند و <b>یک لینک کامل</b> (بدون بخش‌بندی) "
+            "می‌گیری. زیرنویس انگلیسی هم داخل خود فایل است.\n\n"
             "<b>دستورها</b>\n"
             "/start — منوی اصلی\n"
             "/history — دانلودهای اخیر\n"
@@ -530,13 +530,14 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             tr(lang,
                "برای شروع «جستجوی انیمه» را بزن، بعد نسخه، قسمت، کیفیت و مقصد را "
-               "انتخاب کن.\n\n📥 تلگرام: فایل در چت (بزرگ‌تر از ۵۰ مگابایت چند بخش)\n"
-               "☁️ گوگل درایو: یک لینک تک‌فایل\n🐙 گیت‌هاب: لینک آرشیو\n\n"
-               "زیرنویس انگلیسی در همه‌ی حالت‌ها داخل خود فایل (softsub) است.",
+               "انتخاب کن.\n\n📥 تلگرام: تا ۵۰ مگابایت در چت؛ بزرگ‌تر یک لینک کامل "
+               "از گوگل درایو\n☁️ گوگل درایو: یک لینک تک‌فایل\n🐙 گیت‌هاب: لینک "
+               "آرشیو\n\nزیرنویس انگلیسی در همه‌ی حالت‌ها داخل خود فایل (softsub) است.",
                "Press “Search anime”, then pick version, episode, quality and "
-               "target.\n\n📥 Telegram: the file in this chat (over 50 MB arrives in "
-               "parts)\n☁️ Google Drive: one single-file link\n🐙 GitHub: archive "
-               "link\n\nThe English subtitle is embedded in the file (softsub)."),
+               "target.\n\n📥 Telegram: up to 50 MB in the chat; bigger episodes "
+               "arrive as one complete Drive link\n☁️ Google Drive: one single-file "
+               "link\n🐙 GitHub: archive link\n\nThe English subtitle is embedded "
+               "in the file (softsub)."),
             parse_mode=ParseMode.HTML, reply_markup=main_menu(update.effective_user, lang))
         return
 
@@ -1312,23 +1313,34 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
             link = info.get("link")
         else:
             parts = await send_telegram(bot, chat_id, res, ud, on_part=edit)
+            link = res.get("fallback_link") or link
 
         # Record the delivery the moment the file lands: a later hiccup must never
         # upload the same episode again (that used to produce two links).
         db.update_job(job_id, uploaded=1, result_link=link)
 
-        note = ""
+        notes = []
+        if res.get("fallback_link"):
+            notes.append(tr(
+                lang,
+                "ℹ️ این قسمت بیشتر از ۵۰ مگابایت است و تلگرام اجازه‌ی ارسال تک‌فایل "
+                "به ربات را نمی‌دهد؛ همان فایل کامل با یک لینک (بدون بخش‌بندی) "
+                "بالا آمده است.",
+                "ℹ️ This episode is over 50 MB, so Telegram does not let the bot send "
+                "it as one chat file. The same complete file is above as one link, "
+                "with no splitting."))
         if kind == "video":
             soft = res.get("softsub")
             if soft is None and res.get("path"):
                 soft = downloader.has_subtitle_stream(res["path"])
             if not soft:
-                note = tr(
+                notes.append(tr(
                     lang,
                     "⚠️ زیرنویس انگلیسی این قسمت پیدا نشد؛ فایل ویدیو سالم و کامل است. "
                     "برای گرفتن زیرنویس از منو «فقط زیرنویس» را بزن.",
                     "⚠️ The English subtitle for this episode was not available; the "
-                    "video file itself is complete. Use “Subtitles only” to try again.")
+                    "video file itself is complete. Use “Subtitles only” to try again."))
+        note = "\n\n".join(notes)
 
         db.add_history(user_id, meta["title"], int(ud.get("episode") or 1),
                        ud.get("audio", "sub"), res["quality"], target, link)
@@ -1458,6 +1470,18 @@ async def send_telegram(bot, chat_id, res, ud, on_part=None):
             log.warning("single-file send failed, falling back to parts: %s", exc)
             if on_part:
                 await on_part("single file failed, sending parts")
+
+    # No user account available: keep the promise of ONE complete file by putting
+    # it on Drive and sending that single link, instead of several chat parts.
+    if path.suffix.lower() in (".mp4", ".mkv"):
+        try:
+            info = await _upload_drive(res, on_part) if on_part else await asyncio.to_thread(
+                gdrive.upload, str(path))
+            if info.get("link"):
+                res["fallback_link"] = info["link"]
+                return 0
+        except Exception as exc:
+            log.warning("Drive fallback for a big Telegram file failed: %s", exc)
 
     parts = await asyncio.to_thread(downloader.split_for_telegram, str(path))
     for i, part in enumerate(parts, 1):
