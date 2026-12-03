@@ -7,6 +7,14 @@ from .config import DATA_DIR
 
 _DB = Path(DATA_DIR) / "bot.db"
 _lock = threading.Lock()
+# Render has no persistent disk, so a redeploy starts with an empty folder. Pull
+# the Drive snapshot back BEFORE the schema is created; otherwise the fresh
+# (empty) database would always win and history would look like it vanished.
+try:
+    from . import backup as _backup
+    _backup.restore()
+except Exception:
+    pass
 _conn = sqlite3.connect(_DB, check_same_thread=False)
 _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
@@ -19,7 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     last_seen   INTEGER,
     quality     TEXT DEFAULT '720',
     target      TEXT DEFAULT 'telegram',
-    lang        TEXT DEFAULT 'en'
+    lang        TEXT DEFAULT 'fa'
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,6 +78,12 @@ with _conn:
     ):
         if _name not in _cols:
             _conn.execute(f"ALTER TABLE jobs ADD COLUMN {_name} {_decl}")
+    # Existing rows were created when the interface was Persian-only; give them
+    # the Persian default once, then leave each user's own choice alone.
+    if not _conn.execute("SELECT 1 FROM cache WHERE key='lang_migrated'").fetchone():
+        _conn.execute("UPDATE users SET lang='fa'")
+        _conn.execute("INSERT INTO cache(key, value, ts) VALUES('lang_migrated','1',?)",
+                      (int(time.time()),))
 
 
 def _now() -> int:

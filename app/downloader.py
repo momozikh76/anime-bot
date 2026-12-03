@@ -33,6 +33,31 @@ def safe_name(s: str) -> str:
     return (s[:120] or "anime")
 
 
+def season_of(title: str) -> int:
+    """Season number from a title such as 'Blue Box Season 2' or '2nd Season'."""
+    t = title or ""
+    m = (re.search(r"\bseason\s*(\d+)", t, re.I)
+         or re.search(r"\b(\d+)(?:st|nd|rd|th)\s+season", t, re.I))
+    try:
+        return int(m.group(1)) if m else 1
+    except Exception:
+        return 1
+
+
+def episode_name(title: str, episode: int, audio: str = "", quality: str = "",
+                 season: int = None) -> str:
+    """'Blue Box S01E13 [dub] [720p]' — the naming the user asked for."""
+    s = season if season else season_of(title)
+    base_title = re.sub(r"\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season)\s*$",
+                        "", title or "", flags=re.I).strip() or title
+    base = f"{safe_name(base_title)} S{s:02d}E{int(episode):02d}"
+    if audio:
+        base += f" [{audio}]"
+    if quality:
+        base += f" [{QUALITIES.get(str(quality), str(quality))}]"
+    return base
+
+
 async def _report(fn, text):
     if not fn:
         return
@@ -364,6 +389,52 @@ def make_thumb(path: str, at: float = 6.0) -> str | None:
     return None
 
 
+def has_subtitle_stream(path: str) -> bool:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "s",
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=90).stdout.strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
+def mux_subtitle(video: Path, sub: Path) -> bool:
+    """Embed the English subtitle as a soft track inside the MP4.
+
+    Only the subtitle is added; video and audio are copied, so quality and size
+    stay exactly as downloaded. Players such as VLC can turn the track on/off.
+    """
+    tmp = video.with_name(video.stem + ".soft.mp4")
+    _rm(tmp)
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-i", str(video), "-i", str(sub),
+           "-map", "0:v:0", "-map", "0:a:0?", "-map", "1:0",
+           "-c", "copy", "-c:s", "mov_text",
+           "-metadata:s:s:0", "language=eng",
+           "-metadata:s:s:0", "title=English",
+           "-disposition:s:0", "default",
+           "-movflags", "+faststart", str(tmp)]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=1800, check=True)
+    except Exception as exc:
+        log.warning("subtitle mux failed: %s", exc)
+        _rm(tmp)
+        return False
+    if not tmp.exists() or tmp.stat().st_size < video.stat().st_size * 0.8:
+        _rm(tmp)
+        return False
+    try:
+        video.unlink()
+        tmp.rename(video)
+    except Exception as exc:
+        log.warning("subtitle mux rename failed: %s", exc)
+        _rm(tmp)
+        return False
+    return True
+
+
 def _complete(path: Path, expected: float = 0.0, want_audio: bool = True) -> bool:
     if not path.exists() or path.stat().st_size < 2_000_000:
         return False
@@ -386,7 +457,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
     outdir = Path(DOWNLOAD_DIR) / str(job_id)
     outdir.mkdir(parents=True, exist_ok=True)
     h = int(quality)
-    final = outdir / f"{safe_name(anime_title)} - E{episode:03d} [{audio}][{QUALITIES[quality]}].mp4"
+    final = outdir / f"{episode_name(anime_title, episode, audio, quality)}.mp4"
 
     async with semaphore():
         last = None
@@ -478,11 +549,15 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                        f"audio={'yes' if audio_ok else 'no'})")
 
                 sub_path = await _subtitle(info.get("subtitles") or [], final)
+                soft = False
+                if sub_path:
+                    soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                 shutil.rmtree(seg_root, ignore_errors=True)
                 await _report(progress, "downloaded")
                 return {
                     "path": str(final),
                     "subs": str(sub_path) if sub_path else None,
+                    "softsub": soft,
                     "size": final.stat().st_size,
                     "quality": QUALITIES[quality],
                     "audio": audio,
@@ -506,10 +581,14 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                             *_headers(finfo["referer"]), finfo["url"]])
                 if _complete(final, float(fstreams.get("duration") or 0), True):
                     sub_path = await _subtitle(finfo.get("subtitles") or [], final)
+                    soft = False
+                    if sub_path:
+                        soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                     await _report(progress, "downloaded")
                     return {
                         "path": str(final),
                         "subs": str(sub_path) if sub_path else None,
+                        "softsub": soft,
                         "size": final.stat().st_size,
                         "quality": QUALITIES[quality],
                         "audio": audio,
@@ -527,7 +606,7 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
     audio = "dub" if audio == "dub" else "sub"
     outdir = Path(DOWNLOAD_DIR) / str(job_id)
     outdir.mkdir(parents=True, exist_ok=True)
-    target = outdir / f"{safe_name(anime_title)} - E{episode:03d} [{audio}].srt"
+    target = outdir / f"{episode_name(anime_title, episode, audio)}.srt"
 
     async with semaphore():
         last = None
