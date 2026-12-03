@@ -1605,6 +1605,7 @@ async def post_init(app: Application):
         BotCommand("start", "منوی اصلی"),
         BotCommand("history", "دانلودهای اخیر"),
         BotCommand("settings", "تنظیمات پیش‌فرض"),
+        BotCommand("language", "فارسی / English"),
         BotCommand("cancel", "لغو مرحله‌ی فعلی"),
         BotCommand("help", "راهنما"),
     ])
