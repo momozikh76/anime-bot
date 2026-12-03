@@ -175,7 +175,8 @@ def welcome_text(lang: str) -> str:
             "🎌 <b>Anime downloader</b>\n\n"
             "Search for a show, pick the <b>subbed</b> or <b>dubbed</b> version, "
             "choose an episode and quality, then say where to send it:\n\n"
-            "📥 <b>Telegram</b> — the file right in this chat\n"
+            "📥 <b>Telegram</b> — the file right in this chat (up to 50 MB; bigger "
+            "episodes as one complete Drive link)\n"
             "☁️ <b>Google Drive</b> — one single-file download link\n"
             "🐙 <b>GitHub</b> — a permanent archive\n\n"
             "Files are delivered without re-encoding, with the English subtitle "
@@ -185,7 +186,8 @@ def welcome_text(lang: str) -> str:
         "🎌 <b>ربات دانلود انیمه</b>\n\n"
         "یک انیمه را جستجو کن، نسخه‌ی <b>زیرنویس</b> یا <b>دوبله</b> را انتخاب کن، "
         "قسمت و کیفیت را بزن و بگو کجا برایت بفرستم:\n\n"
-        "📥 <b>تلگرام</b> — فایل مستقیم در چت\n"
+        "📥 <b>تلگرام</b> — فایل مستقیم در چت (تا ۵۰ مگابایت؛ بزرگ‌تر به‌صورت یک "
+        "لینک کامل از گوگل درایو)\n"
         "☁️ <b>گوگل درایو</b> — یک لینک تک‌فایل\n"
         "🐙 <b>گیت‌هاب</b> — آرشیو همیشگی\n\n"
         "همه‌ی فایل‌ها بدون کدگذاری مجدد و با کیفیت اصلی آماده می‌شوند و "
@@ -254,7 +256,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = lang_of(update.effective_user.id)
-    rows = db.user_history(update.effective_user.id, 10)
+    rows = db.user_history(update.effective_user.id, 20)
     if not rows:
         await update.message.reply_text(tr(lang, "هنوز چیزی دانلود نکرده‌ای.",
                                            "Nothing downloaded yet."),
@@ -542,7 +544,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "history":
-        rows = db.user_history(uid, 5)
+        rows = db.user_history(uid, 10)
         if not rows:
             await q.edit_message_text(tr(lang, "هنوز چیزی دانلود نکرده‌ای.",
                                          "Nothing downloaded yet."),
@@ -558,8 +560,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 txt.append(f"   {r['link']}")
                 links.append([InlineKeyboardButton(
                     f"🔗 {escape(r['anime'])[:24]} E{r['episode']}", url=r["link"])])
-        rows_kb = links[:5] + [[InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
-                                                     callback_data="menu")]]
+        rows_kb = links[:10] + [[InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                                      callback_data="menu")]]
         await q.edit_message_text("\n".join(txt), parse_mode=ParseMode.HTML,
                                   disable_web_page_preview=True,
                                   reply_markup=kb(rows_kb))
@@ -1193,6 +1195,9 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
         if info.get("acodec") == "":
             lines.append(tr(lang, "⚠️ بدون صدا", "⚠️ No audio"))
         delivered = tlabel(lang, target)
+        if res.get("fallback_link") and target == "telegram":
+            delivered = tr(lang, "تلگرام (لینک گوگل درایو)",
+                           "Telegram (Google Drive link)")
         if parts and parts > 1:
             delivered += tr(lang, f" — {parts} بخش", f" — {parts} parts")
         lines.append(f"📤 {delivered}")
@@ -1325,10 +1330,10 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                 lang,
                 "ℹ️ این قسمت بیشتر از ۵۰ مگابایت است و تلگرام اجازه‌ی ارسال تک‌فایل "
                 "به ربات را نمی‌دهد؛ همان فایل کامل با یک لینک (بدون بخش‌بندی) "
-                "بالا آمده است.",
+                "در همین پیام آمده است.",
                 "ℹ️ This episode is over 50 MB, so Telegram does not let the bot send "
-                "it as one chat file. The same complete file is above as one link, "
-                "with no splitting."))
+                "it as one chat file. The same complete file is in this message as "
+                "one link, with no splitting."))
         if kind == "video":
             soft = res.get("softsub")
             if soft is None and res.get("path"):
