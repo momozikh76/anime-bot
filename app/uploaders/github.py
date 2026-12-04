@@ -199,16 +199,20 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
     raise last if isinstance(last, Exception) else GithubError(str(last))
 
 
-def prune(full: str = None, keep: int = None) -> int:
+def prune(full: str = None, keep: int = None, max_bytes: int = None) -> int:
     """Delete the oldest archive releases so the repo never grows without bound.
 
     GitHub keeps every release asset forever, so an always-on archive would fill
-    up. Keeping only the newest ``keep`` releases bounds it; the /d/ link of a
-    pruned episode stops working, which is the documented retention behaviour.
+    up. The newest ``keep`` releases are kept, plus a total-size cap
+    (``GITHUB_ARCHIVE_GB``) because a handful of 720p episodes can outweigh a
+    large count. The /d/ link of a pruned episode stops working, which is the
+    documented retention behaviour. At least the newest release is always kept.
     """
-    from ..config import GITHUB_KEEP_RELEASES
+    from ..config import GITHUB_KEEP_RELEASES, GITHUB_ARCHIVE_GB
     keep = GITHUB_KEEP_RELEASES if keep is None else keep
-    if keep <= 0:
+    if max_bytes is None:
+        max_bytes = int(GITHUB_ARCHIVE_GB * 1073741824) if GITHUB_ARCHIVE_GB > 0 else 0
+    if keep <= 0 and max_bytes <= 0:
         return 0
     full = full or ensure_repo()
     removed = 0
@@ -225,13 +229,20 @@ def prune(full: str = None, keep: int = None) -> int:
             rels.extend(data)
             if len(data) < 100:
                 break
-        for rel in rels[keep:]:  # the API returns newest first
-            try:
-                requests.delete(f"{API}/repos/{full}/releases/{rel['id']}",
-                                headers=_headers(), timeout=60)
-                removed += 1
-            except Exception:
-                pass
+        kept_bytes = 0
+        for index, rel in enumerate(rels):  # the API returns newest first
+            size = sum(int(a.get("size") or 0) for a in rel.get("assets") or [])
+            over_count = keep > 0 and index >= keep
+            over_size = max_bytes > 0 and index > 0 and (kept_bytes + size) > max_bytes
+            if over_count or over_size:
+                try:
+                    requests.delete(f"{API}/repos/{full}/releases/{rel['id']}",
+                                    headers=_headers(), timeout=60)
+                    removed += 1
+                except Exception:
+                    pass
+            else:
+                kept_bytes += size
     except Exception:
         pass
     return removed

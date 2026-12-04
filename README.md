@@ -78,7 +78,8 @@ database and Telegram's update queue.
 | `X265_CRF_720` / `X265_CRF_480` | no | default 26 / 27 |
 | `X265_PRESET` | no | default `fast` |
 | `X265_CHUNKS` | no | `4` (default) parallel runners for episodes ≥ 8 min; `1` = one runner |
-| `GITHUB_KEEP_RELEASES` | no | newest archive releases to keep, default 80; 0 = never prune |
+| `GITHUB_KEEP_RELEASES` | no | newest archive releases to keep, default 80; 0 = no count limit |
+| `GITHUB_ARCHIVE_GB` | no | total archive size cap in GB, default 4; 0 = no size limit |
 | `ENCODE_REPO` | no | repo holding `encode.yml`; default `<owner>/anime-bot` |
 
 ## Run locally

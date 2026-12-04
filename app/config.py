@@ -37,8 +37,12 @@ GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN", "").strip()
                 or os.getenv("GITHUB_PAT", "").strip())
 GITHUB_REPO = os.getenv("GITHUB_REPO", "anime--sotarge").strip()
 # How many newest archive releases to keep in GITHUB_REPO. Older ones are pruned
-# hourly so an always-on archive cannot grow without bound. 0 disables pruning.
+# hourly so an always-on archive cannot grow without bound. 0 disables the count
+# limit. A separate total-size cap (GITHUB_ARCHIVE_GB) is also enforced.
 GITHUB_KEEP_RELEASES = int(os.getenv("GITHUB_KEEP_RELEASES", "80") or 0)
+# Total gigabytes the archive may hold before the oldest releases are pruned.
+# 0 disables the size limit. Large episodes make a size cap safer than a count.
+GITHUB_ARCHIVE_GB = float(os.getenv("GITHUB_ARCHIVE_GB", "4") or 0)
 
 # Limits
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
