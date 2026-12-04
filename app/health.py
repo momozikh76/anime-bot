@@ -90,7 +90,9 @@ class _Health(BaseHTTPRequestHandler):
             self._download(dl)
             return
         if self.path.startswith("/healthz"):
-            info = {"status": "ok", "uptime_seconds": int(time.time() - STARTED)}
+            info = {"status": "ok", "uptime_seconds": int(time.time() - STARTED),
+                    "commit": os.getenv("RENDER_GIT_COMMIT", "")[:7],
+                    "x265": os.getenv("X265", "1") != "0"}
             try:
                 from . import db
                 info["active_jobs"] = db.active_jobs()
