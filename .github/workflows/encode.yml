@@ -53,10 +53,62 @@ jobs:
         run: df -h . | tail -1
 
       - name: Download the verified source
+        env:
+          SOURCE_PARTS: ${{ github.event.client_payload.source_parts }}
+          SOURCE_SIZE: ${{ github.event.client_payload.source_size }}
+          SOURCE_SHA256: ${{ github.event.client_payload.source_sha256 }}
         run: |
           set -euo pipefail
-          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
-            -o source.mp4 "$SOURCE_URL"
+          # The bot cuts big episodes into byte ranges and uploads them at the
+          # same time (one Render-to-GitHub stream is slow). They are fetched in
+          # parallel here and joined back into the exact original file.
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+
+          urls = [u for u in json.loads(os.environ.get("SOURCE_PARTS") or "[]") if u]
+          if not urls:
+              urls = [os.environ["SOURCE_URL"]]
+
+          def fetch(item):
+              index, url = item
+              req = urllib.request.Request(url, headers={"User-Agent": "anime-bot"})
+              name = f"part{index:02d}"
+              with urllib.request.urlopen(req, timeout=900) as r, open(name, "wb") as fh:
+                  while True:
+                      block = r.read(1024 * 1024)
+                      if not block:
+                          break
+                      fh.write(block)
+              return name
+
+          with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+              parts = list(pool.map(fetch, enumerate(urls)))
+
+          with open("source.mp4", "wb") as out:
+              for name in parts:
+                  with open(name, "rb") as fh:
+                      while True:
+                          block = fh.read(1024 * 1024)
+                          if not block:
+                              break
+                          out.write(block)
+                  os.remove(name)
+
+          size = os.path.getsize("source.mp4")
+          print("source bytes:", size, "parts:", len(parts))
+          want = os.environ.get("SOURCE_SIZE") or ""
+          if want and int(want) != size:
+              raise SystemExit(f"source size {size} != {want}")
+          digest = os.environ.get("SOURCE_SHA256") or ""
+          if digest:
+              h = hashlib.sha256()
+              with open("source.mp4", "rb") as fh:
+                  for block in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(block)
+              if h.hexdigest() != digest:
+                  raise SystemExit("source checksum mismatch")
+          PY
           ls -lh source.mp4
           ffprobe -v error -show_entries format=duration -of \
             default=noprint_wrappers=1:nokey=1 source.mp4

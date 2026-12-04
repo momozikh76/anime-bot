@@ -114,6 +114,14 @@ class _Health(BaseHTTPRequestHandler):
                      .get("q") or [""])[0].strip()
             if query:
                 info["search"] = _probe_search(query)
+            bench = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                     .get("bench") or [""])[0].strip()
+            if bench.isdigit():
+                try:
+                    from . import encoder
+                    info["bench"] = encoder.bench_transfer(int(bench))
+                except Exception as exc:
+                    info["bench"] = {"error": str(exc)[:200]}
             body = json.dumps(info).encode()
             self._send(200, body, "application/json")
             return

@@ -8,8 +8,11 @@ audio and muxing the chosen English subtitle), then downloads the result and
 checks it before the normal delivery targets run.
 """
 import asyncio
+import hashlib
+import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +24,12 @@ from .uploaders import github as gh
 API = "https://api.github.com"
 EVENT = "encode_x265"
 WORKFLOW = "encode.yml"
+
+# One stream between the free Render box and GitHub moves roughly half a
+# megabyte per second. Splitting the big transfers into a few byte ranges and
+# running them at once multiplies that.
+PARTS = max(1, int(os.getenv("X265_PARTS", "4") or 4))
+SPLIT_OVER = 48 * 1024 * 1024
 
 _owner_cache: str | None = None
 
@@ -166,10 +175,95 @@ def sweep(max_age_hours: float = 6.0) -> int:
     return removed
 
 
-def _download_sync(asset: dict, dest: Path, state: dict) -> Path:
-    repo = encode_repo()
+def _asset_url(asset: dict) -> str:
+    return f"{API}/repos/{encode_repo()}/releases/assets/{asset['id']}"
+
+
+def _range_size(asset: dict) -> int | None:
+    """Total size if GitHub's asset endpoint honours a byte range."""
+    try:
+        r = requests.get(_asset_url(asset),
+                         headers={**_headers(), "Accept": "application/octet-stream",
+                                  "Range": "bytes=0-0"},
+                         stream=True, timeout=(30, 60), allow_redirects=True)
+        try:
+            if r.status_code != 206:
+                return None
+            span = r.headers.get("Content-Range") or ""
+            if "/" in span and span.rsplit("/", 1)[1].isdigit():
+                return int(span.rsplit("/", 1)[1])
+        finally:
+            r.close()
+    except Exception:
+        return None
+    return None
+
+
+def _download_parallel(asset: dict, dest: Path, state: dict, parts: int) -> Path | None:
+    """Fetch several byte ranges at once; None means 'use the single stream'."""
+    size = _range_size(asset)
+    if not size or size < SPLIT_OVER:
+        return None
+    parts = max(2, min(parts, 6))
+    step = (size + parts - 1) // parts
+    sent = {}
+    lock = threading.Lock()
+
+    def one(index: int) -> None:
+        start = index * step
+        end = min(size, start + step) - 1
+        if start > end:
+            return
+        got = 0
+        url = _asset_url(asset)
+        headers = {**_headers(), "Accept": "application/octet-stream",
+                   "Range": f"bytes={start}-{end}"}
+        with requests.get(url, headers=headers, stream=True,
+                          timeout=(30, 120)) as r:
+            if r.status_code != 206:
+                raise EncodeError(f"range {index} answered {r.status_code}")
+            with open(dest.with_suffix(f".part{index}"), "wb") as fh:
+                for chunk in r.iter_content(1024 * 256):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    got += len(chunk)
+                    with lock:
+                        sent[index] = got
+                        state["pct"] = int(sum(sent.values()) * 100 / size)
+
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        with ThreadPoolExecutor(max_workers=parts) as pool:
+            list(pool.map(one, range(parts)))
+        with open(dest, "wb") as out:
+            for index in range(parts):
+                part = dest.with_suffix(f".part{index}")
+                if part.exists():
+                    with open(part, "rb") as fh:
+                        while True:
+                            data = fh.read(1024 * 1024)
+                            if not data:
+                                break
+                            out.write(data)
+                    part.unlink()
+    except Exception:
+        for index in range(parts):
+            dest.with_suffix(f".part{index}").unlink(missing_ok=True)
+        return None
+    if dest.stat().st_size < size - 1024:
+        return None
+    state["pct"] = 100
+    return dest
+
+
+def _download_sync(asset: dict, dest: Path, state: dict, parts: int = 1) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    url = f"{API}/repos/{repo}/releases/assets/{asset['id']}"
+    if parts > 1:
+        got = _download_parallel(asset, dest, state, parts)
+        if got is not None:
+            return got
+    url = _asset_url(asset)
     total = int(asset.get("size") or 0)
     done = 0
     with requests.get(url, headers={**_headers(), "Accept": "application/octet-stream"},
@@ -189,10 +283,11 @@ def _download_sync(asset: dict, dest: Path, state: dict) -> Path:
     return dest
 
 
-async def _download(asset: dict, dest: Path, progress=None) -> Path:
+async def _download(asset: dict, dest: Path, progress=None, parts: int = 1) -> Path:
     """Stream the release asset in a thread and keep the progress card alive."""
     state = {"pct": 0}
-    task = asyncio.create_task(asyncio.to_thread(_download_sync, asset, dest, state))
+    task = asyncio.create_task(
+        asyncio.to_thread(_download_sync, asset, dest, state, parts))
     last = -10
     while True:
         done, _ = await asyncio.wait({task}, timeout=8)
@@ -229,6 +324,125 @@ async def _wait_for_asset(tag: str, progress=None, timeout: float = 10800.0) -> 
     raise EncodeError("x265 encoding took too long (over 3 hours)")
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _split_source(path: Path, parts: int, workdir: Path) -> list[Path]:
+    """Cut a file into byte ranges without loading it all into memory."""
+    size = path.stat().st_size
+    parts = max(2, min(parts, 6))
+    step = (size + parts - 1) // parts
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = []
+    remaining = size
+    with open(path, "rb") as src:
+        for index in range(parts):
+            if remaining <= 0:
+                break
+            target = workdir / f"src.part{index}"
+            want = min(step, remaining)
+            with open(target, "wb") as dst:
+                left = want
+                while left > 0:
+                    block = src.read(min(1024 * 1024, left))
+                    if not block:
+                        break
+                    dst.write(block)
+                    left -= len(block)
+            remaining -= want
+            out.append(target)
+    return out
+
+
+def _upload_parts(paths: list[Path], tag: str, repo: str, label: str,
+                  progress, loop) -> list[str]:
+    """Upload the byte ranges at the same time, reporting one combined percent."""
+    sizes = [p.stat().st_size for p in paths]
+    total = sum(sizes) or 1
+    sent = [0] * len(paths)
+    lock = threading.Lock()
+    state = {"pct": 0}
+    links: list[str | None] = [None] * len(paths)
+
+    def make_cb(index: int):
+        def cb(value: int) -> None:
+            with lock:
+                sent[index] = int(sizes[index] * max(0, min(100, value)) / 100)
+                pct = int(sum(sent) * 100 / total)
+                if pct < state["pct"] + 5 and pct != 100:
+                    return
+                state["pct"] = pct
+            try:
+                if loop is not None:
+                    loop.call_soon_threadsafe(_push_pct, progress, loop, pct)
+            except Exception:
+                pass
+        return cb
+
+    def one(index: int) -> None:
+        links[index] = gh.upload(str(paths[index]), tag,
+                                 f"source.part{index}", repo,
+                                 make_cb(index), f"{label}.part{index}")["link"]
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+        list(pool.map(one, range(len(paths))))
+    missing = [i for i, link in enumerate(links) if not link]
+    if missing:
+        raise EncodeError(f"source part upload failed: {missing}")
+    return [link for link in links if link]
+
+
+def bench_transfer(mb: int = 8, parts: int = 4) -> dict:
+    """Measure upload and download throughput to GitHub, single vs parallel."""
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    mb = max(1, min(mb, 64))
+    blob = os.urandom(1024 * 1024)
+    work = Path(tempfile.mkdtemp(prefix="bench-"))
+    data = work / "blob.bin"
+    with open(data, "wb") as fh:
+        for _ in range(mb):
+            fh.write(blob)
+    out = {"mb": mb, "upload": {}, "download": {}}
+    tag = f"x265-bench-{int(time.time())}"
+    try:
+        started = time.monotonic()
+        up = gh.upload(str(data), tag, "blob.bin", encode_repo(), None, "blob")
+        out["upload"]["single_mbps"] = round(
+            mb / max(0.001, time.monotonic() - started), 2)
+        asset = _asset(encode_repo(), tag)
+        started = time.monotonic()
+        target = work / "single.bin"
+        if asset:
+            _download_sync(asset, target, {}, 1)
+            out["download"]["single_mbps"] = round(
+                target.stat().st_size / 1048576 / max(0.001, time.monotonic() - started), 2)
+        if parts > 1 and asset:
+            got = _download_parallel(asset, work / "multi.bin", {}, parts)
+            out["download"]["parallel_parts"] = parts
+            out["download"]["parallel_ok"] = got is not None
+        if parts > 1:
+            slices = _split_source(data, parts, work / "parts")
+            started = time.monotonic()
+            _upload_parts(slices, tag, encode_repo(), "blob", None, None)
+            out["upload"]["parallel_mbps"] = round(
+                mb / max(0.001, time.monotonic() - started), 2)
+            out["upload"]["parallel_parts"] = len(slices)
+    except Exception as exc:
+        out["error"] = str(exc)[:200]
+    finally:
+        _delete_release(tag)
+        import shutil as _sh
+        _sh.rmtree(work, ignore_errors=True)
+    return out
+
+
 async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                  height: int, expected: float = 0.0, progress=None,
                  crf: int = 26, preset: str = "fast", attempts: int = 2) -> Path:
@@ -237,30 +451,45 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
         raise EncodeError("GITHUB_TOKEN is not configured")
     repo = encode_repo()
     src_tag = f"{tag}-src"
-
-    await _say(progress, "x265 uploading source")
-    up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
-                                 "source.mp4", repo, out_name, progress,
-                                 asyncio.get_running_loop())
-    payload = {
-        "source_url": up["link"],
-        "subtitle_url": "",
-        "tag": tag,
-        "height": str(height),
-        "crf": str(crf),
-        "preset": preset,
-        "duration": f"{expected:.1f}",
-    }
-    if subtitle and Path(subtitle).exists() and Path(subtitle).stat().st_size > 0:
-        sub = await asyncio.to_thread(gh.upload, str(subtitle), src_tag,
-                                     "subtitle.srt", repo, None,
-                                     Path(subtitle).name)
-        payload["subtitle_url"] = sub["link"]
-
-    dest = Path(DOWNLOAD_DIR) / tag / out_name
-    last: Exception | None = None
-    total = max(1, attempts)
+    source = Path(source)
+    size = source.stat().st_size
+    work = Path(DOWNLOAD_DIR) / tag / "src-parts"
+    slices: list[Path] = []
     try:
+        await _say(progress, "x265 uploading source")
+        if PARTS > 1 and size >= SPLIT_OVER:
+            slices = await asyncio.to_thread(_split_source, source, PARTS, work)
+            urls = await asyncio.to_thread(
+                _upload_parts, slices, src_tag, repo, out_name, progress,
+                asyncio.get_running_loop())
+            digest = await asyncio.to_thread(_sha256, source)
+            source_url = urls[0]
+        else:
+            up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
+                                         "source.mp4", repo, out_name, progress,
+                                         asyncio.get_running_loop())
+            urls, digest, source_url = [up["link"]], "", up["link"]
+        payload = {
+            "source_url": source_url,
+            "source_parts": json.dumps(urls) if len(urls) > 1 else "",
+            "source_size": str(size),
+            "source_sha256": digest,
+            "subtitle_url": "",
+            "tag": tag,
+            "height": str(height),
+            "crf": str(crf),
+            "preset": preset,
+            "duration": f"{expected:.1f}",
+        }
+        if subtitle and Path(subtitle).exists() and Path(subtitle).stat().st_size > 0:
+            sub = await asyncio.to_thread(gh.upload, str(subtitle), src_tag,
+                                         "subtitle.srt", repo, None,
+                                         Path(subtitle).name)
+            payload["subtitle_url"] = sub["link"]
+
+        dest = Path(DOWNLOAD_DIR) / tag / out_name
+        last: Exception | None = None
+        total = max(1, attempts)
         for attempt in range(1, total + 1):
             try:
                 # A retry may only need to fetch an already finished asset.
@@ -269,7 +498,7 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                     await asyncio.to_thread(_dispatch, payload)
                     await _say(progress, "x265 queued on GitHub")
                     asset = await _wait_for_asset(tag, progress)
-                return await _download(asset, dest, progress)
+                return await _download(asset, dest, progress, PARTS)
             except EncodeError as exc:
                 last = exc
                 if dest.exists():
@@ -280,6 +509,12 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                 await asyncio.sleep(15 * attempt)
         raise last or EncodeError("x265 encoding failed")
     finally:
+        for part in slices:
+            part.unlink(missing_ok=True)
+        try:
+            work.rmdir()
+        except Exception:
+            pass
         # The source release is always temporary. The encoded release stays until
         # the caller has verified the file, so a failed check can retry cheaply.
         await asyncio.to_thread(_delete_release, src_tag)
