@@ -124,6 +124,40 @@ def _delete_release(tag: str) -> None:
         pass
 
 
+def sweep(max_age_hours: float = 6.0) -> int:
+    """Delete temporary x265 releases left behind by a restart or a failure."""
+    from datetime import datetime, timezone
+    repo = encode_repo()
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    try:
+        for page in range(1, 6):
+            r = requests.get(f"{API}/repos/{repo}/releases", headers=_headers(),
+                             params={"per_page": 100, "page": page}, timeout=45)
+            if r.status_code != 200:
+                break
+            releases = r.json()
+            if not releases:
+                break
+            for rel in releases:
+                tag = str(rel.get("tag_name") or "")
+                if not tag.startswith("x265-"):
+                    continue
+                try:
+                    created = datetime.fromisoformat(
+                        str(rel.get("created_at") or "").replace("Z", "+00:00"))
+                    stamp = created.replace(tzinfo=created.tzinfo or timezone.utc).timestamp()
+                except Exception:
+                    continue
+                if stamp < cutoff:
+                    requests.delete(f"{API}/repos/{repo}/releases/{rel['id']}",
+                                    headers=_headers(), timeout=60)
+                    removed += 1
+    except Exception:
+        pass
+    return removed
+
+
 def _download_sync(asset: dict, dest: Path, state: dict) -> Path:
     repo = encode_repo()
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -197,8 +231,9 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
     src_tag = f"{tag}-src"
 
     await _say(progress, "x265 uploading source")
-    up = await asyncio.to_thread(gh.upload, str(source), src_tag, "source.mp4",
-                                 repo, None, out_name)
+    up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
+                                 "source.mp4", repo, out_name, progress,
+                                 asyncio.get_running_loop())
     payload = {
         "source_url": up["link"],
         "subtitle_url": "",
@@ -217,24 +252,33 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
     dest = Path(DOWNLOAD_DIR) / tag / out_name
     last: Exception | None = None
     total = max(1, attempts)
+    ok = False
     try:
         for attempt in range(1, total + 1):
             try:
-                await asyncio.to_thread(_dispatch, payload)
-                await _say(progress, "x265 queued on GitHub")
-                asset = await _wait_for_asset(tag, progress)
-                return await _download(asset, dest, progress)
+                # A retry may only need to fetch an already finished asset.
+                asset = await asyncio.to_thread(_asset, encode_repo(), tag)
+                if not asset:
+                    await asyncio.to_thread(_dispatch, payload)
+                    await _say(progress, "x265 queued on GitHub")
+                    asset = await _wait_for_asset(tag, progress)
+                result = await _download(asset, dest, progress)
+                ok = True
+                return result
             except EncodeError as exc:
                 last = exc
+                if dest.exists() and not ok:
+                    dest.unlink(missing_ok=True)
                 if attempt >= total:
                     break
                 await _say(progress, "x265 retrying")
                 await asyncio.sleep(15 * attempt)
         raise last or EncodeError("x265 encoding failed")
     finally:
-        # Both releases are temporary: the encoded file is on the bot's disk now.
+        # The source release is always temporary; the encoded one is kept when
+        # the download did not finish, so a retry can fetch it without encoding.
         await asyncio.to_thread(_delete_release, src_tag)
-        if dest.exists():
+        if ok:
             await asyncio.to_thread(_delete_release, tag)
 
 
@@ -245,5 +289,33 @@ async def _say(progress, text: str) -> None:
         r = progress(text)
         if asyncio.iscoroutine(r):
             await r
+    except Exception:
+        pass
+
+
+def _upload_with_progress(path: str, tag: str, asset_name: str, repo: str,
+                          label: str, progress, loop) -> dict:
+    """Upload in this thread while publishing the percentage to the async loop."""
+    state = {"pct": 0}
+
+    def pct(value: int) -> None:
+        try:
+            if value < state["pct"] + 5 and value < 100:
+                return
+            state["pct"] = value
+            loop.call_soon_threadsafe(_push_pct, progress, loop, value)
+        except Exception:
+            pass
+
+    return gh.upload(path, tag, asset_name, repo, pct, label)
+
+
+def _push_pct(progress, loop, value: int) -> None:
+    if not progress:
+        return
+    try:
+        r = progress(f"x265 uploading source {value}%")
+        if asyncio.iscoroutine(r):
+            loop.create_task(r)
     except Exception:
         pass

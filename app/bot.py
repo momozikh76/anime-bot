@@ -1299,6 +1299,13 @@ class Progress:
                 self.stage = (f"{label}\n{bar(int(pct))} {pct}%"
                               if pct.isdigit() else f"{label}...")
                 throttled = True
+            elif tail.startswith("uploading source"):
+                pct = tail.split()[-1].rstrip("%")
+                label = self._t("⬆️ آپلود فایل برای انکود x265",
+                                "⬆️ Uploading the file for x265")
+                self.stage = (f"{label}\n{bar(int(pct))} {pct}%"
+                              if pct.isdigit() else f"{label}...")
+                throttled = True
             elif tail.endswith("min") and tail[:-3].strip().isdigit():
                 mins = int(tail[:-3].strip())
                 self.stage = self._t(
@@ -1778,6 +1785,10 @@ async def _housekeeping():
                 removed = await asyncio.to_thread(downloader.sweep_old, 12)
                 if removed:
                     log.info("swept %d stale download dir(s)", removed)
+                if encoder.configured():
+                    gone = await asyncio.to_thread(encoder.sweep, 6)
+                    if gone:
+                        log.info("swept %d temporary x265 release(s)", gone)
         except Exception:
             pass
         ticks += 1

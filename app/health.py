@@ -136,7 +136,7 @@ def _probe_search(query: str) -> dict:
     Free hosts sometimes block a datacenter's address without blocking the CDN,
     and that looks like "search is broken" from the chat. This shows the truth.
     """
-    out = {"query": query, "mirrors": [], "mkissa": {}, "combined": 0}
+    out = {"query": query, "mirrors": [], "mkissa": {}}
     try:
         from .sources import anikoto
         for host in anikoto._hosts():
