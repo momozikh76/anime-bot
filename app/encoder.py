@@ -124,13 +124,12 @@ def _delete_release(tag: str) -> None:
         pass
 
 
-def _download(asset: dict, dest: Path, progress=None) -> Path:
+def _download_sync(asset: dict, dest: Path, state: dict) -> Path:
     repo = encode_repo()
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{API}/repos/{repo}/releases/assets/{asset['id']}"
     total = int(asset.get("size") or 0)
     done = 0
-    last = -10
     with requests.get(url, headers={**_headers(), "Accept": "application/octet-stream"},
                       stream=True, timeout=(30, 300)) as r:
         r.raise_for_status()
@@ -140,17 +139,28 @@ def _download(asset: dict, dest: Path, progress=None) -> Path:
                     continue
                 fh.write(chunk)
                 done += len(chunk)
-                if progress and total:
-                    pct = int(done * 100 / total)
-                    if pct >= last + 5:
-                        last = pct
-                        try:
-                            progress(f"x265 downloading result {pct}%")
-                        except Exception:
-                            pass
+                if total:
+                    state["pct"] = int(done * 100 / total)
     if total and dest.stat().st_size < total - 1024:
         raise EncodeError(f"encoded file ended at {dest.stat().st_size} of {total} bytes")
+    state["pct"] = 100
     return dest
+
+
+async def _download(asset: dict, dest: Path, progress=None) -> Path:
+    """Stream the release asset in a thread and keep the progress card alive."""
+    state = {"pct": 0}
+    task = asyncio.create_task(asyncio.to_thread(_download_sync, asset, dest, state))
+    last = -10
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=8)
+        if done:
+            task.result()
+            return dest
+        pct = int(state.get("pct") or 0)
+        if progress and pct >= last + 5:
+            last = pct
+            await _say(progress, f"x265 downloading result {pct}%")
 
 
 async def _wait_for_asset(tag: str, progress=None, timeout: float = 10800.0) -> dict:
@@ -213,7 +223,7 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                 await asyncio.to_thread(_dispatch, payload)
                 await _say(progress, "x265 queued on GitHub")
                 asset = await _wait_for_asset(tag, progress)
-                return await asyncio.to_thread(_download, asset, dest, progress)
+                return await _download(asset, dest, progress)
             except EncodeError as exc:
                 last = exc
                 if attempt >= total:

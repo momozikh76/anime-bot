@@ -11,7 +11,14 @@ pinned: false
 # Anime Downloader Bot
 
 Telegram bot that searches anime, resolves Sub/Dub episode lists, pulls the HLS stream
-without re-encoding, and delivers the file to Telegram, Google Drive or GitHub Releases.
+without re-encoding, then re-encodes the video to x265 (HEVC) on GitHub Actions,
+muxes the full English dialogue subtitle as a soft track, and delivers the file to
+Telegram, Google Drive or GitHub Releases.
+
+The H.264 source is only an intermediate: it is verified (duration, audio) before a
+temporary release upload, the encode workflow checks the result (hevc, duration,
+audio, subtitle) before the bot downloads it, and the release is cleaned up after.
+Set `X265=0` to skip the encode and deliver the source codec.
 
 ## Environment secrets
 
@@ -19,7 +26,7 @@ without re-encoding, and delivers the file to Telegram, Google Drive or GitHub R
 | --- | --- | --- |
 | `BOT_TOKEN` | yes | from @BotFather |
 | `ADMIN_IDS` | no | comma separated telegram ids for /stats |
-| `GITHUB_TOKEN` | yes for GitHub target | PAT with `repo` scope |
+| `GITHUB_TOKEN` | yes for GitHub target and x265 | PAT with `repo` scope |
 | `GITHUB_REPO` | no | default `anime--sotarge` |
 | `GDRIVE_TOKEN_JSON` | yes for Drive target | full JSON of the authorized user token |
 | `GDRIVE_FOLDER_ID` | no | target folder id |
@@ -27,6 +34,10 @@ without re-encoding, and delivers the file to Telegram, Google Drive or GitHub R
 | `PROXY` | no | http/socks proxy for scraping |
 | `MAX_CONCURRENT_DOWNLOADS` | no | default 2 |
 | `DAILY_LIMIT_PER_USER` | no | default 15 |
+| `X265` | no | `1` (default) encodes to HEVC on GitHub Actions |
+| `X265_CRF_720` / `X265_CRF_480` | no | default 26 / 27 |
+| `X265_PRESET` | no | default `fast` |
+| `ENCODE_REPO` | no | repo holding `encode.yml`; default `<owner>/anime-bot` |
 
 ## Run locally
 

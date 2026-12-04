@@ -484,37 +484,47 @@ def _run_sync(cmd) -> None:
 
 async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: str,
                 slug: str, episode: int, audio: str, quality: str,
-                expected: float, progress=None, target_name: str = "") -> tuple[Path, bool]:
+                expected: float, progress=None, target_name: str = "",
+                release_slot: bool = False) -> tuple[Path, bool]:
     """Turn the verified H.264 episode into an x265 one with soft subtitles."""
     if not target_name:
         target_name = (f"{episode_name(anime_title, episode, audio, quality,
                                      codec='x265')}.mp4")
     target = outdir / target_name
     tag = encoder.tag_for(slug, episode, audio, int(quality))
-    await _report(progress, "x265 preparing")
-    encoded = await encoder.encode(
-        source, subtitle, target.name, tag, int(quality), expected, progress,
-        crf=X265_CRF.get(quality, 26), preset=X265_PRESET)
-    info = describe(str(encoded))
-    if (info.get("vcodec") or "").lower() != "hevc":
-        _rm(encoded)
-        raise encoder.EncodeError(
-            f"encoder returned {info.get('vcodec') or 'no video stream'}")
-    if not _complete(encoded, expected, True):
-        _rm(encoded)
-        raise encoder.EncodeError("encoded file is incomplete or muted")
-    if subtitle and subtitle.exists() and not has_subtitle_stream(str(encoded)):
-        _rm(encoded)
-        raise encoder.EncodeError("encoded file lost the subtitle")
-    if encoded != target:
-        _rm(target)
-        try:
-            shutil.move(str(encoded), str(target))
-        except Exception as exc:
+    # Encoding happens on GitHub, not here, so the download slot is handed back
+    # while waiting; blocking another user for an hour would be pointless.
+    sem = semaphore() if release_slot else None
+    if sem is not None:
+        sem.release()
+    try:
+        await _report(progress, "x265 preparing")
+        encoded = await encoder.encode(
+            source, subtitle, target.name, tag, int(quality), expected, progress,
+            crf=X265_CRF.get(quality, 26), preset=X265_PRESET)
+        info = describe(str(encoded))
+        if (info.get("vcodec") or "").lower() != "hevc":
             _rm(encoded)
-            raise encoder.EncodeError(f"could not store the encoded file: {exc}")
-    _rm(source)
-    return target, bool(subtitle and Path(subtitle).exists())
+            raise encoder.EncodeError(
+                f"encoder returned {info.get('vcodec') or 'no video stream'}")
+        if not _complete(encoded, expected, True):
+            _rm(encoded)
+            raise encoder.EncodeError("encoded file is incomplete or muted")
+        if subtitle and subtitle.exists() and not has_subtitle_stream(str(encoded)):
+            _rm(encoded)
+            raise encoder.EncodeError("encoded file lost the subtitle")
+        if encoded != target:
+            _rm(target)
+            try:
+                shutil.move(str(encoded), str(target))
+            except Exception as exc:
+                _rm(encoded)
+                raise encoder.EncodeError(f"could not store the encoded file: {exc}")
+        _rm(source)
+        return target, bool(subtitle and Path(subtitle).exists())
+    finally:
+        if sem is not None:
+            await sem.acquire()
 
 
 async def download(anime_title: str, slug: str, episode: int, audio: str, quality: str,
@@ -651,7 +661,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                 if use_x265:
                     final, soft = await _x265(final, sub_path, outdir, anime_title,
                                               slug, episode, audio, quality,
-                                              expected, progress)
+                                              expected, progress, release_slot=True)
                 elif sub_path:
                     soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                 await _report(progress, "downloaded")
@@ -693,7 +703,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         final, soft = await _x265(
                             final, sub_path, outdir, anime_title, slug, episode,
                             audio, quality, float(fstreams.get("duration") or 0),
-                            progress)
+                            progress, release_slot=True)
                     elif sub_path:
                         soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                     await _report(progress, "downloaded")
