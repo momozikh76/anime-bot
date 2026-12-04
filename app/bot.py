@@ -42,6 +42,9 @@ def _spawn_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
     async def runner():
         if delay:
             await asyncio.sleep(delay)
+            # A cancel during the wait must also stop the retry it was waiting for.
+            if downloader.is_canceled(job_id):
+                return
             job = await asyncio.to_thread(db.get_job, job_id)
             if not job or job["status"] != "queued":
                 return
@@ -549,15 +552,29 @@ def _cancel_user_job(user_id: int) -> bool:
     # The flag stops ffmpeg children running in worker threads; the cancel stops
     # the async side and any pending retry timer.
     name = task.get_name() or ""
+    job_id = 0
     if name.startswith("job:"):
-        job_id = name.split(":", 1)[1]
+        job_id = int(name.split(":", 1)[1])
         downloader.request_cancel(job_id)
         try:
-            db.update_job(int(job_id), status="cancelled", error="cancelled by user",
+            db.update_job(job_id, status="cancelled", error="cancelled by user",
                           finished_at=int(time.time()))
         except Exception:
             pass
     task.cancel()
+    if job_id:
+        # Delete the partial download only once the task (and any worker-thread
+        # child) has really stopped, so nothing recreates the folder afterwards.
+        async def _after():
+            try:
+                await task
+            except BaseException:
+                pass
+            await asyncio.to_thread(downloader.cleanup_job_dir, job_id)
+        try:
+            asyncio.create_task(_after())
+        except Exception:
+            pass
     return True
 
 
@@ -893,8 +910,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                      "⏳ Loading episodes..."))
         try:
             src = source_for(slug)
-            meta = await asyncio.to_thread(src.anime_meta, slug)
-            eps = await asyncio.to_thread(src.episodes, meta["ani_id"])
+            # The search card already knows the site's numeric anime id, so the
+            # episode list can be fetched while the title page is still loading.
+            hint = ""
+            if data.startswith("an:") and ref.isdigit():
+                hint = (ud.get("results") or [{}])[index].get("ani_id") or ""
+            if hint:
+                meta, eps = await asyncio.gather(
+                    asyncio.to_thread(src.anime_meta, slug, hint),
+                    asyncio.to_thread(src.episodes, hint))
+            else:
+                meta = await asyncio.to_thread(src.anime_meta, slug)
+                eps = await asyncio.to_thread(src.episodes, meta["ani_id"])
         except Exception as exc:
             await q.edit_message_text(
                 tr(lang, f"دریافت این عنوان ممکن نشد:\n{str(exc)[:120]}",
@@ -1614,15 +1641,29 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
     return "\n".join(lines)
 
 
+def _release_if_terminal(job_id: int) -> None:
+    """Drop the /cancel flag once the job can no longer be resumed."""
+    try:
+        st = (db.get_job(job_id) or {}).get("status")
+        if st in ("done", "cancelled", "failed"):
+            downloader.clear_cancel(job_id)
+    except Exception:
+        pass
+
+
 async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                   ud: dict, view: Progress | None = None):
-    # A fresh try must not inherit an old /cancel flag (a retry reuses the job id).
-    downloader.clear_cancel(job_id)
+    # A retry that was cancelled during its delay must not start: the cancel flag
+    # is set before the wait ends.
+    if downloader.is_canceled(job_id):
+        _release_if_terminal(job_id)
+        return
     token = downloader.bind_job(job_id)
     try:
         await _run_job_inner(app, user_id, job_id, chat_id, message_id, ud, view)
     finally:
         downloader.unbind_job(token)
+        _release_if_terminal(job_id)
 
 
 async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_id: int,
@@ -1909,8 +1950,15 @@ async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_i
                                              callback_data="menu")]]))
     finally:
         final_job = db.get_job(job_id)
-        if final_job and final_job["status"] == "done":
+        status = (final_job or {}).get("status")
+        if status == "done":
+            # Delivered: the downloaded file and its segments are no longer needed.
             downloader.cleanup_job_dir(job_id)
+        elif status == "cancelled":
+            # Cancelled: nothing will resume it, so do not keep the partial files.
+            downloader.cleanup_job_dir(job_id)
+        # A failed job keeps its segments on disk on purpose: the automatic retry
+        # resumes from them. sweep_old() removes them if no retry ever comes.
 
 
 async def _upload_drive(res, edit, pruned=None):
@@ -2143,7 +2191,10 @@ async def post_init(app: Application):
 
 def build_app() -> Application:
     request = HTTPXRequest(connect_timeout=30, read_timeout=300, write_timeout=900)
-    builder = Application.builder().token(BOT_TOKEN).request(request).post_init(post_init)
+    builder = (Application.builder().token(BOT_TOKEN).request(request)
+               # Updates used to be handled one at a time: one slow search froze
+               # every later button press in the queue. Buttons now respond at once.
+               .concurrent_updates(4).post_init(post_init))
     if BOT_API_URL:
         builder = builder.base_url(f"{BOT_API_URL}/bot").base_file_url(f"{BOT_API_URL}/file/bot")
     app = builder.build()

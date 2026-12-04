@@ -1,5 +1,6 @@
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 
 import httpx
@@ -97,14 +98,35 @@ def live_host() -> str:
 
 
 def _search_page(host: str, query: str, page: int = 1) -> str:
-    """Search one mirror. A challenge page answers 200 but has no result cards."""
-    with _client(20) as c:
-        r = c.get(f"{host}/filter", params={"keyword": query, "page": page})
-        if r.status_code < 400 and 'id="list-items"' in r.text:
-            return r.text
-    with _client(20) as c:
-        r = c.get(f"{host}/search", params={"keyword": query})
-        return r.text
+    """Search one mirror. A challenge page answers 200 but has no result cards.
+
+    Both candidate paths are asked at the same time: a slow or dead mirror used
+    to cost two separate 20-second timeouts before the next mirror was tried,
+    which is most of the delay between tapping two buttons in the chat.
+    """
+    paths = [(f"{host}/filter", {"keyword": query, "page": page}),
+             (f"{host}/search", {"keyword": query})]
+    best = ""
+    with httpx.Client(timeout=8, headers=HEADERS, follow_redirects=True,
+                      limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+                      **({"proxy": PROXY} if PROXY else {})) as c:
+        def ask(path):
+            r = c.get(path[0], params=path[1])
+            return r
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(ask, p) for p in paths]
+            for fut in futures:
+                try:
+                    r = fut.result()
+                except Exception:
+                    continue
+                if r.status_code < 400:
+                    if 'id="list-items"' in r.text:
+                        return r.text
+                    if not best:
+                        best = r.text
+    return best
 
 
 def search(query: str, page: int = 1) -> list[dict]:
@@ -113,24 +135,56 @@ def search(query: str, page: int = 1) -> list[dict]:
     Some mirrors sit behind a bot wall: they reply 200 with a challenge page that
     still mentions the site name, so "first page that looks like the site" is not
     enough. Only a page containing result cards counts as a working search.
+
+    Mirrors are asked in parallel, cached-first, and the first real result set
+    wins. Serially walking three mirrors was the reason a search took a third of
+    a minute whenever one mirror was slow.
     """
-    last = None
-    for host in _hosts():
-        try:
-            html = _search_page(host, query, page)
-            if not looks_like_site(html):
-                db.cache_set(f"anikoto:dead:{host}", "1")
-                last = SourceError(f"{host} is not serving the site")
+    hosts = _hosts()
+    if not hosts:
+        return []
+    if len(hosts) == 1:
+        return _search_one(hosts[0], query, page)[1]
+
+    results: dict[int, tuple[str, list[dict]]] = {}
+    pool = ThreadPoolExecutor(max_workers=min(3, len(hosts)))
+    futures = {pool.submit(_search_one, h, query, page): i
+               for i, h in enumerate(hosts)}
+    try:
+        for fut in as_completed(futures, timeout=25):
+            i = futures[fut]
+            try:
+                host, out = fut.result()
+            except Exception:
                 continue
-            out = _parse_results(html, exclude=query)
+            results[i] = (host, out)
             if out:
-                if db.cache_get("anikoto:host", ttl=3600) != host:
-                    db.cache_set("anikoto:host", host)
-                return out
-            last = SourceError(f"{host} returned no results")
-        except Exception as exc:
-            last = exc
+                break
+    except Exception:
+        pass
+    finally:
+        # Do not block on a mirror that is still hanging after we have an answer.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    for i in sorted(results):
+        host, out = results[i]
+        if out:
+            if db.cache_get("anikoto:host", ttl=3600) != host:
+                db.cache_set("anikoto:host", host)
+            return out
     return []
+
+
+def _search_one(host: str, query: str, page: int = 1) -> tuple[str, list[dict]]:
+    try:
+        html = _search_page(host, query, page)
+        if not looks_like_site(html):
+            db.cache_set(f"anikoto:dead:{host}", "1")
+            return host, []
+        return host, _parse_results(html, exclude=query)
+    except Exception:
+        db.cache_set(f"anikoto:dead:{host}", "1")
+        return host, []
 
 
 def _parse_results(html: str, exclude: str = "") -> list[dict]:

@@ -48,11 +48,13 @@ single-runner encode instead of hanging.
   uploads again, and the result card says the old bot uploads were rotated. Only
   files this bot created are ever touched. If even that is impossible, the episode
   is archived on GitHub instead of failing.
-- **The source CDN** can refuse a datacenter address with an anti-bot wall (HTTP
-  403). The bot now probes one segment first, retries with a real Chrome TLS
-  fingerprint, downloads only three segments at a time, and stops immediately when
-  the wall is confirmed instead of flooding it. That cooldown is shared by all new
-  jobs so one blocked server cannot burn the address for hours.
+- **The source CDN** throttles the request *rate*, not the address: a single
+  segment always answers 200. The bot therefore keeps a shared request budget
+  (about two segments a second), slows down when the host pushes back, and keeps
+  every downloaded segment on disk, so a retry resumes exactly where the last one
+  stopped instead of starting the episode again. Only a real anti-bot challenge
+  page (a named WAF block, not a plain 403/429) stops a job and sets a cooldown.
+  Chrome TLS impersonation is tried automatically when plain HTTP is refused.
 - **GitHub** keeps only the newest `GITHUB_KEEP_RELEASES` releases (default 80) and
   prunes the rest hourly, so the archive never grows without bound. Temporary encode
   releases are deleted too.

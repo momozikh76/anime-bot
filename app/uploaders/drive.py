@@ -32,8 +32,14 @@ def _folder(service) -> str:
 
 
 def _app_files(service, parents: list[str]) -> list[dict]:
-    """Files the app created, oldest first (the natural deletion order)."""
-    q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    """Files the app created, oldest first (the natural deletion order).
+
+    The token uses the ``drive.file`` scope, so Google itself only exposes files
+    this app created; the owner clause keeps that guarantee explicit. When a
+    folder is configured, pruning is confined to it as well.
+    """
+    q = ("trashed = false and 'me' in owners "
+         "and mimeType != 'application/vnd.google-apps.folder'")
     if parents:
         q += f" and '{parents[0]}' in parents"
     try:
