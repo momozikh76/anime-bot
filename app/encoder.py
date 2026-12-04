@@ -10,6 +10,7 @@ checks it before the normal delivery targets run.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -32,6 +33,8 @@ PARTS = max(1, int(os.getenv("X265_PARTS", "4") or 4))
 SPLIT_OVER = 48 * 1024 * 1024
 
 _owner_cache: str | None = None
+
+log = logging.getLogger("anime-bot")
 
 
 class EncodeError(Exception):
@@ -461,12 +464,26 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
     try:
         await _say(progress, "x265 uploading source")
         if PARTS > 1 and size >= SPLIT_OVER:
-            slices = await asyncio.to_thread(_split_source, source, PARTS, work)
-            urls = await asyncio.to_thread(
-                _upload_parts, slices, src_tag, repo, out_name, progress,
-                asyncio.get_running_loop())
-            digest = await asyncio.to_thread(_sha256, source)
-            source_url = urls[0]
+            try:
+                slices = await asyncio.to_thread(_split_source, source, PARTS, work)
+                urls = await asyncio.to_thread(
+                    _upload_parts, slices, src_tag, repo, out_name, progress,
+                    asyncio.get_running_loop())
+                digest = await asyncio.to_thread(_sha256, source)
+                source_url = urls[0]
+            except Exception as exc:
+                # One slow or rejected part must not lose the episode: fall back
+                # to the single stream that has always worked.
+                log.warning("parallel source upload failed (%s); retrying as one stream", exc)
+                for part in slices:
+                    part.unlink(missing_ok=True)
+                slices = []
+                await asyncio.to_thread(_delete_release, src_tag)
+                await _say(progress, "x265 uploading source")
+                up = await asyncio.to_thread(_upload_with_progress, str(source),
+                                             src_tag, "source.mp4", repo, out_name,
+                                             progress, asyncio.get_running_loop())
+                urls, digest, source_url = [up["link"]], "", up["link"]
         else:
             up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
                                          "source.mp4", repo, out_name, progress,
