@@ -557,12 +557,14 @@ async def _encode_chunks(source, subtitle, out_name, tag, height, expected, prog
     try:
         await _say(progress, f"x265 uploading source ({len(plan)} pieces)")
         urls, digest = await _publish_source(source, src_tag, repo, out_name, progress)
+        # repository_dispatch accepts at most 10 client_payload keys, so the
+        # chunk payload deliberately omits subtitle_url (the subtitle is muxed
+        # back in here after the pieces are joined, not on the runner).
         payload = {
             "source_url": urls[0],
             "source_parts": json.dumps(urls) if len(urls) > 1 else "",
             "source_size": str(size),
             "source_sha256": digest,
-            "subtitle_url": "",
             "tag": tag,
             "height": str(height),
             "crf": str(crf),
