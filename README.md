@@ -20,6 +20,12 @@ temporary release upload, the encode workflow checks the result (hevc, duration,
 audio, subtitle) before the bot downloads it, and the release is cleaned up after.
 Set `X265=0` to skip the encode and deliver the source codec.
 
+The free Render box talks to GitHub over a single slow stream, so episodes larger
+than 48 MB are cut into byte ranges and uploaded (and later downloaded) several at
+a time; if a range fails, the transfer falls back to one stream automatically. The
+size never changes: the ranges are joined back byte-for-byte and checked with a
+SHA-256 before encoding.
+
 ## Environment secrets
 
 | Key | Required | Notes |

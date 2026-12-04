@@ -54,3 +54,8 @@ X265 = os.getenv("X265", "1").strip().lower() not in ("0", "false", "no", "off")
 X265_CRF = {"480": int(os.getenv("X265_CRF_480", "27")),
             "720": int(os.getenv("X265_CRF_720", "26"))}
 X265_PRESET = os.getenv("X265_PRESET", "fast").strip() or "fast"
+
+# Encode a long episode as several keyframe-aligned pieces on parallel GitHub
+# runners, then join them. 1 keeps the proven single-runner path; the split is
+# only used when the episode is long enough and every cut lands on a keyframe.
+X265_CHUNKS = max(1, int(os.getenv("X265_CHUNKS", "1") or 1))

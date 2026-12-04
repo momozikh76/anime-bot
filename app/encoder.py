@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -25,6 +26,11 @@ from .uploaders import github as gh
 API = "https://api.github.com"
 EVENT = "encode_x265"
 WORKFLOW = "encode.yml"
+# A long episode is cut at keyframes and each piece is encoded on its own
+# runner in parallel, then joined here. One public runner only has a few cores,
+# so four pieces finish in roughly a quarter of the time.
+EVENT_CHUNKS = "encode_x265_chunks"
+WORKFLOW_CHUNKS = "encode_chunks.yml"
 
 # One stream between the free Render box and GitHub moves roughly half a
 # megabyte per second. Splitting the big transfers into a few byte ranges and
@@ -75,9 +81,9 @@ def tag_for(slug: str, episode: int, audio: str, height: int) -> str:
     return f"x265-{stem[:40]}-e{episode}-{audio}-{height}p-{int(time.time())}"
 
 
-def _dispatch(payload: dict) -> None:
+def _dispatch(payload: dict, event: str = EVENT) -> None:
     r = requests.post(f"{API}/repos/{encode_repo()}/dispatches", headers=_headers(),
-                      json={"event_type": EVENT, "client_payload": payload}, timeout=45)
+                      json={"event_type": event, "client_payload": payload}, timeout=45)
     if r.status_code not in (200, 201, 204):
         raise EncodeError(f"dispatch failed: {r.status_code} {r.text[:200]}")
 
@@ -102,9 +108,9 @@ def _asset(repo: str, tag: str) -> dict | None:
     return None
 
 
-def _run_state(tag: str) -> tuple[str, str]:
+def _run_state(tag: str, workflow: str = WORKFLOW) -> tuple[str, str]:
     """('wait', '') / ('ok', '') / ('failed', 'message') for this encode tag."""
-    url = f"{API}/repos/{encode_repo()}/actions/workflows/{WORKFLOW}/runs"
+    url = f"{API}/repos/{encode_repo()}/actions/workflows/{workflow}/runs"
     try:
         r = requests.get(url, headers=_headers(), timeout=30,
                          params={"event": "repository_dispatch", "per_page": 40})
@@ -404,6 +410,211 @@ def _upload_parts(paths: list[Path], tag: str, repo: str, label: str,
     return [link for link in links if link]
 
 
+def _probe_duration(path) -> float:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=120).stdout.strip()
+        return float(out) if out else 0.0
+    except Exception:
+        return 0.0
+
+
+def chunk_plan(path, count: int, expected: float = 0.0) -> list[dict]:
+    """Split a long episode into contiguous, evenly sized pieces.
+
+    An empty result means "encode in one piece". ffmpeg's accurate input seeking
+    makes every piece start exactly at its time (it decodes from the previous
+    keyframe and discards the rest), so the pieces join without a gap; the last
+    piece runs to the end so nothing is dropped. Short episodes are left whole.
+    """
+    if count < 2:
+        return []
+    duration = expected or _probe_duration(path)
+    if duration < 480:
+        return []
+    # At most one piece per ~3 minutes: more, and the per-runner startup cost
+    # would outweigh the parallelism.
+    count = max(2, min(int(count), int(duration // 180)))
+    plan = []
+    for i in range(count):
+        start = duration * i / count
+        end = duration * (i + 1) / count
+        plan.append({"i": i, "start": round(start, 3),
+                     "dur": round(end - start, 3), "last": i == count - 1})
+    return plan
+
+
+def _assets_by_name(repo: str, tag: str) -> dict:
+    rel = _release(repo, tag)
+    if not rel:
+        return {}
+    return {a.get("name"): a for a in rel.get("assets") or []
+            if a.get("state") == "uploaded" and int(a.get("size") or 0) > 0}
+
+
+async def _wait_for_parts(tag: str, names: list[str], progress=None,
+                          timeout: float = 10800.0) -> dict:
+    start = time.monotonic()
+    last = -1
+    while time.monotonic() - start < timeout:
+        have = await asyncio.to_thread(_assets_by_name, encode_repo(), tag)
+        if all(n in have for n in names):
+            return have
+        state, message = await asyncio.to_thread(_run_state, tag, WORKFLOW_CHUNKS)
+        elapsed = time.monotonic() - start
+        if state == "failed" and elapsed > 45:
+            raise EncodeError(message)
+        if state == "missing" and elapsed > 300:
+            raise EncodeError("the x265 chunk workflow did not start on GitHub")
+        done = sum(1 for n in names if n in have)
+        if progress and done > last:
+            last = done
+            try:
+                await progress(f"x265 {done}/{len(names)} pieces")
+            except Exception:
+                pass
+        await asyncio.sleep(20)
+    raise EncodeError("x265 chunked encoding took too long (over 3 hours)")
+
+
+def _concat_mux(listfile, source, subtitle, out) -> None:
+    """Join the encoded video pieces, then restore the original audio + subtitle."""
+    video = Path(out).with_suffix(".joined.mp4")
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "concat", "-safe", "0", "-i", str(listfile),
+         "-c", "copy", str(video)], check=True)
+    want_sub = bool(subtitle and Path(subtitle).exists()
+                    and Path(subtitle).stat().st_size > 0)
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           "-i", str(video), "-i", str(source)]
+    maps = ["-map", "0:v:0", "-map", "1:a:0?"]
+    if want_sub:
+        cmd += ["-i", str(subtitle)]
+        maps += ["-map", "2:0"]
+    cmd += maps + ["-c:v", "copy", "-c:a", "copy"]
+    if want_sub:
+        cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
+                "-metadata:s:s:0", "title=English", "-disposition:s:0", "default"]
+    cmd += ["-tag:v", "hvc1", "-movflags", "+faststart", str(out)]
+    subprocess.run(cmd, check=True)
+    video.unlink(missing_ok=True)
+
+
+async def _publish_source(source: Path, src_tag: str, repo: str, label: str,
+                          progress) -> tuple[list[str], str]:
+    """Upload the episode to the temporary release, in parallel ranges when big."""
+    source = Path(source)
+    size = source.stat().st_size
+    work = Path(DOWNLOAD_DIR) / src_tag / "src-parts"
+    slices: list[Path] = []
+    try:
+        if PARTS > 1 and size >= SPLIT_OVER:
+            try:
+                slices = await asyncio.to_thread(_split_source, source, PARTS, work)
+                urls = await asyncio.to_thread(
+                    _upload_parts, slices, src_tag, repo, label, progress,
+                    asyncio.get_running_loop())
+                digest = await asyncio.to_thread(_sha256, source)
+                return urls, digest
+            except Exception as exc:
+                # One slow or rejected part must not lose the episode: fall back
+                # to the single stream that has always worked.
+                log.warning("parallel source upload failed (%s); retrying as one stream",
+                            exc)
+                for part in slices:
+                    part.unlink(missing_ok=True)
+                slices = []
+                await asyncio.to_thread(_delete_release, src_tag)
+                await _say(progress, "x265 uploading source")
+        up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
+                                     "source.mp4", repo, label, progress,
+                                     asyncio.get_running_loop())
+        return [up["link"]], ""
+    finally:
+        for part in slices:
+            part.unlink(missing_ok=True)
+        try:
+            work.rmdir()
+        except Exception:
+            pass
+
+
+async def _encode_chunks(source, subtitle, out_name, tag, height, expected, progress,
+                         crf, preset, plan, attempts) -> Path:
+    """Encode the pieces on a matrix of runners, then join them here."""
+    if not configured():
+        raise EncodeError("GITHUB_TOKEN is not configured")
+    repo = encode_repo()
+    src_tag = f"{tag}-src"
+    source = Path(source)
+    size = source.stat().st_size
+    work = Path(DOWNLOAD_DIR) / tag
+    work.mkdir(parents=True, exist_ok=True)
+    names = [f"part{p['i']}.mp4" for p in plan]
+    try:
+        await _say(progress, f"x265 uploading source ({len(plan)} pieces)")
+        urls, digest = await _publish_source(source, src_tag, repo, out_name, progress)
+        payload = {
+            "source_url": urls[0],
+            "source_parts": json.dumps(urls) if len(urls) > 1 else "",
+            "source_size": str(size),
+            "source_sha256": digest,
+            "subtitle_url": "",
+            "tag": tag,
+            "height": str(height),
+            "crf": str(crf),
+            "preset": preset,
+            "duration": f"{expected:.1f}",
+            "chunks": json.dumps(plan),
+        }
+        last: Exception | None = None
+        total = max(1, attempts)
+        for attempt in range(1, total + 1):
+            try:
+                have = await asyncio.to_thread(_assets_by_name, repo, tag)
+                if not all(n in have for n in names):
+                    await asyncio.to_thread(_dispatch, payload, EVENT_CHUNKS)
+                    await _say(progress,
+                               f"x265 queued on GitHub ({len(plan)} pieces)")
+                have = await _wait_for_parts(tag, names, progress)
+                asset_dir = work / "pieces"
+                asset_dir.mkdir(parents=True, exist_ok=True)
+                parts = []
+                for index, name in enumerate(names):
+                    dest = asset_dir / name
+                    await _say(progress,
+                               f"x265 fetching piece {index + 1}/{len(names)}")
+                    await _download(have[name], dest, None, PARTS)
+                    parts.append(dest)
+                await _say(progress, "x265 joining pieces")
+                listfile = asset_dir / "pieces.txt"
+                listfile.write_text(
+                    "\n".join(f"file '{p.as_posix()}'" for p in parts),
+                    encoding="utf-8")
+                out = work / out_name
+                await asyncio.to_thread(_concat_mux, listfile, source, subtitle, out)
+                for part in parts:
+                    part.unlink(missing_ok=True)
+                listfile.unlink(missing_ok=True)
+                try:
+                    asset_dir.rmdir()
+                except Exception:
+                    pass
+                return out
+            except EncodeError as exc:
+                last = exc
+                if attempt >= total:
+                    break
+                await _say(progress, "x265 retrying")
+                await asyncio.sleep(15 * attempt)
+        raise last or EncodeError("x265 chunked encoding failed")
+    finally:
+        await asyncio.to_thread(_delete_release, src_tag)
+
+
 def bench_transfer(mb: int = 8, parts: int = 4) -> dict:
     """Measure upload and download throughput to GitHub, single vs parallel."""
     import tempfile
@@ -451,46 +662,35 @@ def bench_transfer(mb: int = 8, parts: int = 4) -> dict:
 
 async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                  height: int, expected: float = 0.0, progress=None,
-                 crf: int = 26, preset: str = "fast", attempts: int = 2) -> Path:
-    """Upload the verified H.264 episode, encode it to x265, fetch the result."""
+                 crf: int = 26, preset: str = "fast", attempts: int = 2,
+                 chunks: int | None = None) -> Path:
+    """Upload the verified H.264 episode, encode it to x265, fetch the result.
+
+    When the episode is long enough and the boundaries can land on keyframes,
+    the encode is spread over several runners at once; otherwise a single runner
+    encodes the whole episode.
+    """
     if not configured():
         raise EncodeError("GITHUB_TOKEN is not configured")
+    if chunks is None:
+        from .config import X265_CHUNKS
+        chunks = X265_CHUNKS
+    source = Path(source)
+    plan: list[dict] = []
+    if chunks and int(chunks) >= 2:
+        plan = await asyncio.to_thread(chunk_plan, source, int(chunks), expected)
+    if plan:
+        return await _encode_chunks(source, subtitle, out_name, tag, height, expected,
+                                    progress, crf, preset, plan, attempts)
+
     repo = encode_repo()
     src_tag = f"{tag}-src"
-    source = Path(source)
     size = source.stat().st_size
-    work = Path(DOWNLOAD_DIR) / tag / "src-parts"
-    slices: list[Path] = []
     try:
         await _say(progress, "x265 uploading source")
-        if PARTS > 1 and size >= SPLIT_OVER:
-            try:
-                slices = await asyncio.to_thread(_split_source, source, PARTS, work)
-                urls = await asyncio.to_thread(
-                    _upload_parts, slices, src_tag, repo, out_name, progress,
-                    asyncio.get_running_loop())
-                digest = await asyncio.to_thread(_sha256, source)
-                source_url = urls[0]
-            except Exception as exc:
-                # One slow or rejected part must not lose the episode: fall back
-                # to the single stream that has always worked.
-                log.warning("parallel source upload failed (%s); retrying as one stream", exc)
-                for part in slices:
-                    part.unlink(missing_ok=True)
-                slices = []
-                await asyncio.to_thread(_delete_release, src_tag)
-                await _say(progress, "x265 uploading source")
-                up = await asyncio.to_thread(_upload_with_progress, str(source),
-                                             src_tag, "source.mp4", repo, out_name,
-                                             progress, asyncio.get_running_loop())
-                urls, digest, source_url = [up["link"]], "", up["link"]
-        else:
-            up = await asyncio.to_thread(_upload_with_progress, str(source), src_tag,
-                                         "source.mp4", repo, out_name, progress,
-                                         asyncio.get_running_loop())
-            urls, digest, source_url = [up["link"]], "", up["link"]
+        urls, digest = await _publish_source(source, src_tag, repo, out_name, progress)
         payload = {
-            "source_url": source_url,
+            "source_url": urls[0],
             "source_parts": json.dumps(urls) if len(urls) > 1 else "",
             "source_size": str(size),
             "source_sha256": digest,
@@ -529,12 +729,6 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                 await asyncio.sleep(15 * attempt)
         raise last or EncodeError("x265 encoding failed")
     finally:
-        for part in slices:
-            part.unlink(missing_ok=True)
-        try:
-            work.rmdir()
-        except Exception:
-            pass
         # The source release is always temporary. The encoded release stays until
         # the caller has verified the file, so a failed check can retry cheaply.
         await asyncio.to_thread(_delete_release, src_tag)

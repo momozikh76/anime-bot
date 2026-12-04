@@ -1,0 +1,194 @@
+name: x265 chunk encode
+run-name: x265 chunks ${{ github.event.client_payload.tag }}
+
+# A long episode is cut into even pieces and every piece is encoded on its own
+# runner at the same time, so a 24 minute episode finishes in a fraction of the
+# single-runner time. The bot downloads the pieces and joins them, restoring the
+# original audio and the chosen English subtitle.
+on:
+  repository_dispatch:
+    types: [encode_x265_chunks]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: x265-${{ github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  chunk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(github.event.client_payload.chunks) }}
+    env:
+      SOURCE_URL: ${{ github.event.client_payload.source_url }}
+      SOURCE_PARTS: ${{ github.event.client_payload.source_parts }}
+      SOURCE_SIZE: ${{ github.event.client_payload.source_size }}
+      SOURCE_SHA256: ${{ github.event.client_payload.source_sha256 }}
+      TAG: ${{ github.event.client_payload.tag }}
+      HEIGHT: ${{ github.event.client_payload.height }}
+      CRF: ${{ github.event.client_payload.crf }}
+      PRESET: ${{ github.event.client_payload.preset }}
+      DURATION: ${{ github.event.client_payload.duration }}
+      INDEX: ${{ matrix.chunk.i }}
+      START: ${{ matrix.chunk.start }}
+      PIECE: ${{ matrix.chunk.dur }}
+      LAST: ${{ matrix.chunk.last }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Ensure ffmpeg with libx265
+        run: |
+          set -euo pipefail
+          if command -v ffmpeg >/dev/null 2>&1 \
+            && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "libx265"; then
+            echo "using the ffmpeg that ships with the runner"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "libx265" \
+            || { echo "this ffmpeg has no libx265"; exit 1; }
+
+      - name: Download the verified source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+
+          urls = [u for u in json.loads(os.environ.get("SOURCE_PARTS") or "[]") if u]
+          if not urls:
+              urls = [os.environ["SOURCE_URL"]]
+
+          def fetch(item):
+              index, url = item
+              req = urllib.request.Request(url, headers={"User-Agent": "anime-bot"})
+              name = f"part{index:02d}"
+              with urllib.request.urlopen(req, timeout=900) as r, open(name, "wb") as fh:
+                  while True:
+                      block = r.read(1024 * 1024)
+                      if not block:
+                          break
+                      fh.write(block)
+              return name
+
+          with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+              parts = list(pool.map(fetch, enumerate(urls)))
+
+          with open("source.mp4", "wb") as out:
+              for name in parts:
+                  with open(name, "rb") as fh:
+                      while True:
+                          block = fh.read(1024 * 1024)
+                          if not block:
+                              break
+                          out.write(block)
+                  os.remove(name)
+
+          size = os.path.getsize("source.mp4")
+          want = os.environ.get("SOURCE_SIZE") or ""
+          if want and int(want) != size:
+              raise SystemExit(f"source size {size} != {want}")
+          digest = os.environ.get("SOURCE_SHA256") or ""
+          if digest:
+              h = hashlib.sha256()
+              with open("source.mp4", "rb") as fh:
+                  for block in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(block)
+              if h.hexdigest() != digest:
+                  raise SystemExit("source checksum mismatch")
+          PY
+
+      - name: Encode one piece
+        run: |
+          set -euo pipefail
+          if [ "${LAST:-false}" = "true" ]; then
+            LIMIT=()
+          else
+            LIMIT=(-t "$PIECE")
+          fi
+          ffmpeg -hide_banner -loglevel warning -stats -y \
+            -ss "$START" -i source.mp4 "${LIMIT[@]}" -an \
+            -c:v libx265 -preset "$PRESET" -crf "$CRF" \
+            -x265-params log-level=error -tag:v hvc1 \
+            -vf "scale=-2:min(ih\,$HEIGHT)" \
+            -movflags +faststart "piece_${INDEX}.mp4"
+          ls -lh "piece_${INDEX}.mp4"
+
+      - name: Verify the piece is complete HEVC
+        run: |
+          set -euo pipefail
+          VCODE=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+            -of csv=p=0 "piece_${INDEX}.mp4")
+          DUR=$(ffprobe -v error -show_entries format=duration -of \
+            default=noprint_wrappers=1:nokey=1 "piece_${INDEX}.mp4")
+          echo "piece=$INDEX codec=$VCODE dur=$DUR want=$PIECE last=${LAST}"
+          [ "$VCODE" = "hevc" ] || { echo "piece is not HEVC"; exit 1; }
+          awk -v got="$DUR" -v want="$PIECE" 'BEGIN {
+            if (want > 0 && got < want - 20) { print "piece is truncated"; exit 1 }
+          }'
+
+      - name: Upload the piece to the release
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" "piece_${INDEX}.mp4" "$INDEX" <<'PY'
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+          tag, path, index = sys.argv[1], sys.argv[2], sys.argv[3]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          api = f"https://api.github.com/repos/{repo}"
+          auth = {"Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"}
+          name = f"part{index}.mp4"
+
+          def call(url, data=None, method=None):
+              req = urllib.request.Request(
+                  url, data=json.dumps(data).encode() if data is not None else None,
+                  headers={**auth, "Content-Type": "application/json"}, method=method)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"{}")
+
+          # Several pieces race to create the same release; only one may win.
+          rel = None
+          for attempt in range(6):
+              try:
+                  rel = call(f"{api}/releases/tags/{urllib.parse.quote(tag)}")
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+                  try:
+                      rel = call(f"{api}/releases", {"tag_name": tag, "name": tag})
+                      break
+                  except urllib.error.HTTPError as create_exc:
+                      if create_exc.code in (422, 409):
+                          time.sleep(2 + attempt * 2)
+                          continue
+                      raise
+          if rel is None:
+              raise SystemExit("could not create or find the release")
+
+          size = os.path.getsize(path)
+          if any(a.get("name") == name and int(a.get("size") or 0) == size
+                 for a in call(f"{api}/releases/{rel['id']}/assets")):
+              print("piece already uploaded")
+              raise SystemExit(0)
+
+          url = (f"https://uploads.github.com/repos/{repo}/releases/"
+                 f"{rel['id']}/assets?name={urllib.parse.quote(name, safe='')}")
+          with open(path, "rb") as fh:
+              body = fh.read()
+          req = urllib.request.Request(url, data=body, method="POST", headers={
+              **auth, "Content-Type": "application/octet-stream",
+              "Content-Length": str(size)})
+          with urllib.request.urlopen(req, timeout=3600) as r:
+              asset = json.loads(r.read())
+          print("uploaded", asset["id"], size)
+          PY
