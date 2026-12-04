@@ -603,6 +603,12 @@ async def _encode_chunks(source, subtitle, out_name, tag, height, expected, prog
                     asset_dir.rmdir()
                 except Exception:
                     pass
+                # The join can only be trusted if the whole episode is there;
+                # otherwise the caller falls back to a single-runner encode.
+                got = await asyncio.to_thread(_probe_duration, out)
+                if expected and got < expected - 5:
+                    raise EncodeError(
+                        f"joined x265 video ends at {got:.0f}s of {expected:.0f}s")
                 return out
             except EncodeError as exc:
                 last = exc
@@ -680,8 +686,15 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
     if chunks and int(chunks) >= 2:
         plan = await asyncio.to_thread(chunk_plan, source, int(chunks), expected)
     if plan:
-        return await _encode_chunks(source, subtitle, out_name, tag, height, expected,
-                                    progress, crf, preset, plan, attempts)
+        try:
+            return await _encode_chunks(source, subtitle, out_name, tag, height,
+                                        expected, progress, crf, preset, plan,
+                                        attempts)
+        except EncodeError as exc:
+            # Never lose an episode to the parallel shortcut: fall back to the
+            # single runner that has always produced a complete file.
+            log.warning("chunked x265 failed (%s); retrying on one runner", exc)
+            await _say(progress, "x265 parallel encode failed, encoding whole episode")
 
     repo = encode_repo()
     src_tag = f"{tag}-src"
