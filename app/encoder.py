@@ -594,7 +594,7 @@ async def _encode_chunks(source, subtitle, out_name, tag, height, expected, prog
                 await _say(progress, "x265 joining pieces")
                 listfile = asset_dir / "pieces.txt"
                 listfile.write_text(
-                    "\n".join(f"file '{p.as_posix()}'" for p in parts),
+                    "\n".join(f"file '{p.resolve().as_posix()}'" for p in parts),
                     encoding="utf-8")
                 out = work / out_name
                 await asyncio.to_thread(_concat_mux, listfile, source, subtitle, out)
@@ -692,9 +692,10 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
             return await _encode_chunks(source, subtitle, out_name, tag, height,
                                         expected, progress, crf, preset, plan,
                                         attempts)
-        except EncodeError as exc:
+        except Exception as exc:
             # Never lose an episode to the parallel shortcut: fall back to the
-            # single runner that has always produced a complete file.
+            # single runner that has always produced a complete file. This also
+            # catches local join bugs (e.g. a bad concat) that are not EncodeError.
             log.warning("chunked x265 failed (%s); retrying on one runner", exc)
             await _say(progress, "x265 parallel encode failed, encoding whole episode")
 

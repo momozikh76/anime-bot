@@ -26,6 +26,14 @@ a time; if a range fails, the transfer falls back to one stream automatically. T
 size never changes: the ranges are joined back byte-for-byte and checked with a
 SHA-256 before encoding.
 
+A long episode is also encoded faster: it is cut into evenly sized pieces and each
+piece is encoded on its own GitHub runner at the same time, then joined back here
+with the original audio and the chosen subtitle. Only episodes of 8 minutes or more
+are split (`X265_CHUNKS`, default 4); the pieces are cut at exact timestamps so the
+join has no gap or overlap, and if the parallel run fails or the joined file is
+short, the bot automatically re-encodes the whole episode on a single runner. Short
+episodes and any failure keep the proven one-runner path.
+
 ## Environment secrets
 
 | Key | Required | Notes |
@@ -43,6 +51,7 @@ SHA-256 before encoding.
 | `X265` | no | `1` (default) encodes to HEVC on GitHub Actions |
 | `X265_CRF_720` / `X265_CRF_480` | no | default 26 / 27 |
 | `X265_PRESET` | no | default `fast` |
+| `X265_CHUNKS` | no | `4` (default) parallel runners for episodes ≥ 8 min; `1` = one runner |
 | `ENCODE_REPO` | no | repo holding `encode.yml`; default `<owner>/anime-bot` |
 
 ## Run locally
