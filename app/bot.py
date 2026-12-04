@@ -290,7 +290,7 @@ async def show_qualities(q, ud, lang):
                                       callback_data="menu")])
     text = tr(lang, f"قسمت {ud.get('episode')} — کیفیت را انتخاب کن:",
               f"Episode {ud.get('episode')} — choose the quality:")
-    if X265:
+    if X265 and encoder.configured():
         text += tr(
             lang,
             "\n\n🧬 در مرحله‌ی بعد بین <b>x265 (کم‌حجم‌تر، ولی انکود می‌گیرد)</b> و "
@@ -302,7 +302,7 @@ async def show_qualities(q, ud, lang):
 
 async def show_codec(q, ud, lang):
     rows = []
-    if X265:
+    if X265 and encoder.configured():
         rows.append([InlineKeyboardButton(
             tr(lang, "🧬 x265 — کم‌حجم‌تر (کمی طول می‌کشد)",
                "🧬 x265 — smaller (takes a little time)"),
