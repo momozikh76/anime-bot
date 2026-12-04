@@ -12,8 +12,9 @@ from urllib.parse import urljoin
 
 import httpx
 
-from .config import DOWNLOAD_DIR, PROXY, QUALITIES, UA
+from .config import DOWNLOAD_DIR, PROXY, QUALITIES, UA, X265, X265_CRF, X265_PRESET
 from .sources import anikoto_native, mkissa
+from . import encoder
 
 log = logging.getLogger("anime-bot")
 _sem = None
@@ -45,8 +46,8 @@ def season_of(title: str) -> int:
 
 
 def episode_name(title: str, episode: int, audio: str = "", quality: str = "",
-                 season: int = None) -> str:
-    """'Blue Box S01E13 [dub] [720p]' — the naming the user asked for."""
+                 season: int = None, codec: str = "") -> str:
+    """'Blue Box S01E13 [dub] [720p x265]' — the naming the user asked for."""
     s = season if season else season_of(title)
     base_title = re.sub(
         r"\s*[\(\[]?\s*(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season)\s*[\)\]]?\s*$",
@@ -55,7 +56,8 @@ def episode_name(title: str, episode: int, audio: str = "", quality: str = "",
     if audio:
         base += f" [{audio}]"
     if quality:
-        base += f" [{QUALITIES.get(str(quality), str(quality))}]"
+        label = QUALITIES.get(str(quality), str(quality))
+        base += f" [{label}{' ' + codec if codec else ''}]"
     return base
 
 
@@ -480,6 +482,41 @@ def _run_sync(cmd) -> None:
         raise RuntimeError(f"ffmpeg failed: {' | '.join(tail)[-300:]}")
 
 
+async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: str,
+                slug: str, episode: int, audio: str, quality: str,
+                expected: float, progress=None, target_name: str = "") -> tuple[Path, bool]:
+    """Turn the verified H.264 episode into an x265 one with soft subtitles."""
+    if not target_name:
+        target_name = (f"{episode_name(anime_title, episode, audio, quality,
+                                     codec='x265')}.mp4")
+    target = outdir / target_name
+    tag = encoder.tag_for(slug, episode, audio, int(quality))
+    await _report(progress, "x265 preparing")
+    encoded = await encoder.encode(
+        source, subtitle, target.name, tag, int(quality), expected, progress,
+        crf=X265_CRF.get(quality, 26), preset=X265_PRESET)
+    info = describe(str(encoded))
+    if (info.get("vcodec") or "").lower() != "hevc":
+        _rm(encoded)
+        raise encoder.EncodeError(
+            f"encoder returned {info.get('vcodec') or 'no video stream'}")
+    if not _complete(encoded, expected, True):
+        _rm(encoded)
+        raise encoder.EncodeError("encoded file is incomplete or muted")
+    if subtitle and subtitle.exists() and not has_subtitle_stream(str(encoded)):
+        _rm(encoded)
+        raise encoder.EncodeError("encoded file lost the subtitle")
+    if encoded != target:
+        _rm(target)
+        try:
+            shutil.move(str(encoded), str(target))
+        except Exception as exc:
+            _rm(encoded)
+            raise encoder.EncodeError(f"could not store the encoded file: {exc}")
+    _rm(source)
+    return target, bool(subtitle and Path(subtitle).exists())
+
+
 async def download(anime_title: str, slug: str, episode: int, audio: str, quality: str,
                    job_id: int, progress=None) -> dict:
     if quality not in QUALITIES:
@@ -489,6 +526,8 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
     outdir.mkdir(parents=True, exist_ok=True)
     h = int(quality)
     final = outdir / f"{episode_name(anime_title, episode, audio, quality)}.mp4"
+    # Every video is delivered as HEVC; the source file is only an intermediate.
+    use_x265 = bool(X265) and encoder.configured()
 
     async with semaphore():
         last = None
@@ -608,9 +647,13 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                                     episode, audio)
                     sub_path = await _subtitle(extra, final, expected)
                 soft = False
-                if sub_path:
-                    soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                 shutil.rmtree(seg_root, ignore_errors=True)
+                if use_x265:
+                    final, soft = await _x265(final, sub_path, outdir, anime_title,
+                                              slug, episode, audio, quality,
+                                              expected, progress)
+                elif sub_path:
+                    soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                 await _report(progress, "downloaded")
                 return {
                     "path": str(final),
@@ -620,6 +663,9 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                     "quality": QUALITIES[quality],
                     "audio": audio,
                 }
+            except encoder.EncodeError:
+                shutil.rmtree(outdir / "segments", ignore_errors=True)
+                raise
             except Exception as exc:
                 last = exc
                 log.warning("download attempt %s failed: %s", attempt, exc)
@@ -643,7 +689,12 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         finfo.get("subtitle_tracks") or finfo.get("subtitles") or [],
                         final, float(fstreams.get("duration") or 0))
                     soft = False
-                    if sub_path:
+                    if use_x265:
+                        final, soft = await _x265(
+                            final, sub_path, outdir, anime_title, slug, episode,
+                            audio, quality, float(fstreams.get("duration") or 0),
+                            progress)
+                    elif sub_path:
                         soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
                     await _report(progress, "downloaded")
                     return {
@@ -654,6 +705,8 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         "quality": QUALITIES[quality],
                         "audio": audio,
                     }
+            except encoder.EncodeError:
+                raise
             except Exception as exc:
                 last = exc
                 _rm(final)
@@ -905,6 +958,14 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
         if not matches:
             raise RuntimeError("no video produced")
         final = matches[0]
+    if X265 and encoder.configured():
+        try:
+            final, _ = await _x265(
+                final, None, outdir, title, "direct", 0, "", f"{h}",
+                probe_duration(str(final)) or 0, progress,
+                target_name=f"{safe_name(title)} [{h}p x265].mp4")
+        except encoder.EncodeError as exc:
+            raise RuntimeError(f"x265 encoding failed: {exc}")
     return {"path": str(final), "subs": None, "size": final.stat().st_size,
             "quality": f"{h}p", "audio": "unknown"}
 

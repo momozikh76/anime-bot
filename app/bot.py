@@ -15,9 +15,9 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from . import db, downloader, backup
+from . import db, downloader, backup, encoder
 from .config import (
-    BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES,
+    BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES, X265,
     DAILY_LIMIT_PER_USER, MAX_FILE_MB,
 )
 from .sources import anikoto, anikoto_native, mkissa
@@ -55,8 +55,8 @@ AUDIO_LABEL_EN = {
 }
 AUDIO_SHORT = {"sub": "زیرنویس", "dub": "دوبله"}
 AUDIO_SHORT_EN = {"sub": "Sub", "dub": "Dub"}
-QUALITY_LABEL = {"480": "۴۸۰p", "720": "۷۲۰p", "srt": "زیرنویس"}
-QUALITY_LABEL_EN = {"480": "480p", "720": "720p", "srt": "Subtitle"}
+QUALITY_LABEL = {"480": "۴۸۰p · x265", "720": "۷۲۰p · x265", "srt": "زیرنویس"}
+QUALITY_LABEL_EN = {"480": "480p · x265", "720": "720p · x265", "srt": "Subtitle"}
 
 # Telegram refuses uploads above 50 MB from a bot, so stay a little below it.
 TG_SINGLE_LIMIT = 49 * 1024 * 1024
@@ -286,10 +286,18 @@ async def show_qualities(q, ud, lang):
     rows.append(back_row(lang, "back:kind", "🔙 نوع فایل", "🔙 File type"))
     rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
                                       callback_data="menu")])
-    await q.edit_message_text(
-        tr(lang, f"قسمت {ud.get('episode')} — کیفیت را انتخاب کن:",
-           f"Episode {ud.get('episode')} — choose the quality:"),
-        reply_markup=kb(rows))
+    text = tr(lang, f"قسمت {ud.get('episode')} — کیفیت را انتخاب کن:",
+              f"Episode {ud.get('episode')} — choose the quality:")
+    if X265:
+        text += tr(
+            lang,
+            "\n\n🧬 همه‌ی ویدیوها با کدک <b>x265 (HEVC)</b> ساخته می‌شوند: حجم "
+            "۴۰ تا ۶۰ درصد کمتر با همان کیفیت.\n"
+            "⏳ ساخت هر قسمت ۲۰ تا ۶۰ دقیقه طول می‌کشد؛ ربات پیشرفت را نشان می‌دهد.",
+            "\n\n🧬 Every video is encoded to <b>x265 (HEVC)</b>: 40–60% smaller "
+            "with the same quality.\n"
+            "⏳ Each episode takes 20–60 minutes to encode; the bot shows progress.")
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
 
 
 async def show_targets(q, ud, lang):
@@ -1282,6 +1290,29 @@ class Progress:
                             "📤 Sending as one single file to Telegram")
             self.stage = f"{label}\n{bar(int(pct))} {pct}%" if pct.isdigit() else f"{label}..."
             throttled = True
+        elif text.startswith("x265"):
+            self.streams = {}
+            tail = text[4:].strip()
+            if tail.startswith("downloading result"):
+                pct = tail.split()[-1].rstrip("%")
+                label = self._t("⬇️ دریافت فایل x265", "⬇️ Downloading the x265 file")
+                self.stage = (f"{label}\n{bar(int(pct))} {pct}%"
+                              if pct.isdigit() else f"{label}...")
+                throttled = True
+            elif tail.endswith("min") and tail[:-3].strip().isdigit():
+                mins = int(tail[:-3].strip())
+                self.stage = self._t(
+                    f"🧬 ساخت نسخه x265 — {mins} دقیقه گذشته...",
+                    f"🧬 Encoding x265 — {mins} min elapsed...")
+            elif tail == "queued on GitHub":
+                self.stage = self._t("🧬 در صف انکود x265 روی گیت‌هاب...",
+                                     "🧬 Queued for x265 encoding on GitHub...")
+            elif tail == "retrying":
+                self.stage = self._t("♻️ تلاش دوباره برای انکود x265...",
+                                     "♻️ Retrying the x265 encode...")
+            else:
+                self.stage = self._t("🧬 آماده‌سازی انکود x265...",
+                                     "🧬 Preparing the x265 encode...")
         elif text == "single file failed, sending parts":
             self.stage = self._t("📤 ارسال به‌صورت چند بخش...",
                                  "📤 Sending as several parts...")
@@ -1448,6 +1479,10 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         kind = ud.get("kind", "video")
         res = None
         keep = job.get("file_path")
+        if (keep and X265 and kind == "video"
+                and (downloader.describe(keep).get("vcodec") or "").lower() != "hevc"):
+            # A file cached by an older version is H.264: never deliver it as x265.
+            keep = None
         if keep and Path(keep).exists() and Path(keep).stat().st_size > 0:
             # A previous try already downloaded this file; never download it twice.
             res = {"path": keep,
@@ -1567,7 +1602,9 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
     except Exception as exc:
         log.exception("job %s failed", job_id)
         msg = str(exc)[:250]
-        tries = db.bump_attempt(job_id)
+        # An encode failure already burned the download and a long GitHub run;
+        # retrying the whole episode three times would only cost hours.
+        tries = 3 if isinstance(exc, encoder.EncodeError) else db.bump_attempt(job_id)
         if tries < 3:
             db.update_job(job_id, status="queued", error=msg)
             wait = 45 * tries
@@ -1576,17 +1613,24 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
             asyncio.create_task(_retry_later(app, job_id, wait))
             return
         db.update_job(job_id, status="failed", error=msg[:400], finished_at=int(time.time()))
+        hint = tr(lang,
+                  "معمولاً با انتخاب کیفیت ۴۸۰p یا چند دقیقه بعد دوباره امتحان کردن حل می‌شود.",
+                  "Choosing 480p or trying again in a few minutes usually fixes it.")
+        if isinstance(exc, encoder.EncodeError):
+            hint = tr(lang,
+                      "دانلود و زیرنویس سالم بود، ولی ساخت نسخه‌ی x265 روی گیت‌هاب ناموفق "
+                      "شد. چند دقیقه‌ی دیگر دوباره امتحان کن.",
+                      "The download and subtitle were fine, but the x265 encode on "
+                      "GitHub failed. Try again in a few minutes.")
         await view.finish(
             tr(lang,
                f"❌ <b>این قسمت آماده نشد</b>\n\n"
                f"🎬 {escape(meta.get('title', ''))} — قسمت {ud.get('episode')}\n\n"
-               f"پس از چند تلاش موفق نشد. معمولاً با انتخاب کیفیت ۴۸۰p یا چند دقیقه "
-               f"بعد دوباره امتحان کردن حل می‌شود.\n\n"
+               f"پس از چند تلاش موفق نشد. {hint}\n\n"
                f"<code>{escape(msg)}</code>",
                f"❌ <b>This episode could not be prepared</b>\n\n"
                f"🎬 {escape(meta.get('title', ''))} — episode {ud.get('episode')}\n\n"
-               f"It failed after several tries. Choosing 480p or trying again in a "
-               f"few minutes usually fixes it.\n\n"
+               f"It failed after several tries. {hint}\n\n"
                f"<code>{escape(msg)}</code>"),
             markup=kb([[InlineKeyboardButton(tr(lang, "🔁 دوباره", "🔁 Retry"),
                                              callback_data=f"ep:{ud.get('episode')}")],

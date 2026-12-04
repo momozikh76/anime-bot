@@ -47,3 +47,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 QUALITIES = {"480": "480p", "720": "720p"}
+
+# Every delivered video is re-encoded to x265 (HEVC) on GitHub Actions because
+# the anime sources only ship H.264. Set X265=0 to deliver the source codec.
+X265 = os.getenv("X265", "1").strip().lower() not in ("0", "false", "no", "off")
+X265_CRF = {"480": int(os.getenv("X265_CRF_480", "27")),
+            "720": int(os.getenv("X265_CRF_720", "26"))}
+X265_PRESET = os.getenv("X265_PRESET", "fast").strip() or "fast"

@@ -1,0 +1,143 @@
+name: x265 encode
+run-name: x265 ${{ github.event.client_payload.tag }}
+
+# Free Render has a fraction of one CPU, so HEVC would take hours there. A
+# public repository's Actions minutes are free and the runner has real cores.
+# The bot uploads the verified H.264 episode to a temporary release, this job
+# re-encodes the video stream to x265, copies the audio untouched, muxes the
+# chosen English subtitle, and uploads the finished MP4 back to a release.
+on:
+  repository_dispatch:
+    types: [encode_x265]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: x265-${{ github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  encode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      SOURCE_URL: ${{ github.event.client_payload.source_url }}
+      SUB_URL: ${{ github.event.client_payload.subtitle_url }}
+      TAG: ${{ github.event.client_payload.tag }}
+      HEIGHT: ${{ github.event.client_payload.height }}
+      CRF: ${{ github.event.client_payload.crf }}
+      PRESET: ${{ github.event.client_payload.preset }}
+      DURATION: ${{ github.event.client_payload.duration }}
+      OUT: episode.mp4
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check tools and disk
+        run: |
+          ffmpeg -version | head -1
+          df -h . | tail -1
+
+      - name: Download the verified source
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o source.mp4 "$SOURCE_URL"
+          ls -lh source.mp4
+          ffprobe -v error -show_entries format=duration -of \
+            default=noprint_wrappers=1:nokey=1 source.mp4
+
+      - name: Reject a truncated source before spending CPU
+        run: |
+          set -euo pipefail
+          GOT=$(ffprobe -v error -show_entries format=duration -of \
+            default=noprint_wrappers=1:nokey=1 source.mp4)
+          echo "source seconds: $GOT / expected: ${DURATION:-?}"
+          awk -v got="$GOT" -v want="${DURATION:-0}" 'BEGIN {
+            if (want > 0 && got < want - 10) { print "source is truncated"; exit 1 }
+            if (got < 60) { print "source is too short"; exit 1 }
+          }'
+
+      - name: Encode video to x265 (audio copied)
+        run: |
+          set -euo pipefail
+          if [ -n "${SUB_URL:-}" ]; then
+            curl -fSL --retry 3 --retry-delay 5 --retry-all-errors -o subtitle.srt "$SUB_URL"
+            echo "subtitle bytes: $(wc -c < subtitle.srt)"
+            SUB=(-i subtitle.srt)
+            MAP=(-map 0:v:0 -map 0:a:0? -map 1:0)
+            SUBCODE=(-c:s mov_text -metadata:s:s:0 language=eng
+                     -metadata:s:s:0 title=English -disposition:s:0 default)
+          else
+            SUB=()
+            MAP=(-map 0:v:0 -map 0:a:0?)
+            SUBCODE=()
+          fi
+          ffmpeg -hide_banner -loglevel warning -stats -y \
+            -i source.mp4 "${SUB[@]}" "${MAP[@]}" \
+            -c:v libx265 -preset "$PRESET" -crf "$CRF" \
+            -x265-params log-level=error -tag:v hvc1 \
+            -vf "scale=-2:min(ih\,$HEIGHT)" \
+            -c:a copy "${SUBCODE[@]}" -movflags +faststart "$OUT"
+          ls -lh "$OUT"
+
+      - name: Verify the result is complete HEVC with sound
+        run: |
+          set -euo pipefail
+          VCODE=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+            -of csv=p=0 "$OUT")
+          DUR=$(ffprobe -v error -show_entries format=duration -of \
+            default=noprint_wrappers=1:nokey=1 "$OUT")
+          SRC_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=index \
+            -of csv=p=0 source.mp4 | wc -l)
+          OUT_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=index \
+            -of csv=p=0 "$OUT" | wc -l)
+          echo "codec=$VCODE duration=$DUR audio=$OUT_AUDIO (source $SRC_AUDIO)"
+          [ "$VCODE" = "hevc" ] || { echo "not HEVC"; exit 1; }
+          [ "$SRC_AUDIO" -eq 0 ] || [ "$OUT_AUDIO" -ge 1 ] || { echo "audio lost"; exit 1; }
+          awk -v got="$DUR" -v want="$DURATION" 'BEGIN {
+            if (want > 0 && got < want - 10) { print "encoded file is truncated"; exit 1 }
+          }'
+
+      - name: Upload the encoded episode to a release
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" "$OUT" <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          tag, name = sys.argv[1], sys.argv[2]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          api = f"https://api.github.com/repos/{repo}"
+          auth = {"Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"}
+
+          def call(url, data=None, method=None):
+              req = urllib.request.Request(
+                  url, data=json.dumps(data).encode() if data is not None else None,
+                  headers={**auth, "Content-Type": "application/json"},
+                  method=method)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"{}")
+
+          try:
+              rel = call(f"{api}/releases/tags/{urllib.parse.quote(tag)}")
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              rel = call(f"{api}/releases", {"tag_name": tag, "name": tag})
+
+          size = os.path.getsize(name)
+          url = (f"https://uploads.github.com/repos/{repo}/releases/"
+                 f"{rel['id']}/assets?name={urllib.parse.quote(name, safe='')}")
+          with open(name, "rb") as fh:
+              body = fh.read()
+          req = urllib.request.Request(url, data=body, method="POST", headers={
+              **auth, "Content-Type": "application/octet-stream",
+              "Content-Length": str(size)})
+          with urllib.request.urlopen(req, timeout=3600) as r:
+              asset = json.loads(r.read())
+          call(f"{api}/releases/assets/{asset['id']}", {"label": tag}, method="PATCH")
+          print("uploaded", asset["id"], size)
+          PY
