@@ -655,7 +655,8 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                     await _report(progress, "fetching English subtitle")
                     extra = await asyncio.to_thread(_anikoto_subs, anime_title,
                                                     episode, audio)
-                    sub_path = await _subtitle(extra, final, expected)
+                    sub_path = await _subtitle(extra["tracks"], final,
+                                               extra["duration"] or expected)
                 soft = False
                 shutil.rmtree(seg_root, ignore_errors=True)
                 if use_x265:
@@ -769,8 +770,8 @@ def _resolve_info(anime_title: str, slug: str, episode: int, audio: str,
     return anikoto_native.resolve(slug, episode, audio, skip)
 
 
-def _anikoto_subs(anime_title: str, episode: int, audio: str) -> list[str]:
-    """English subtitle URLs from Anikoto (MKissa ships no subtitle tracks)."""
+def _anikoto_subs(anime_title: str, episode: int, audio: str) -> dict:
+    """English subtitle tracks from Anikoto (MKissa ships none), plus duration."""
     from .sources import anikoto
     for query in (anime_title, re.sub(r"^the\s+", "", anime_title or "", flags=re.I)):
         try:
@@ -792,13 +793,14 @@ def _anikoto_subs(anime_title: str, episode: int, audio: str) -> list[str]:
                     continue
                 info = anikoto_native.resolve(result["slug"], episode, audio)
                 tracks = info.get("subtitle_tracks") or []
+                if not tracks and info.get("subtitles"):
+                    tracks = info["subtitles"]
                 if tracks:
-                    return tracks
-                if info.get("subtitles"):
-                    return info["subtitles"]
+                    return {"tracks": tracks,
+                            "duration": float(info.get("duration") or 0)}
             except Exception:
                 continue
-    return []
+    return {"tracks": [], "duration": 0.0}
 
 
 async def download_subtitles(anime_title: str, slug: str, episode: int, audio: str,
@@ -821,8 +823,10 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
                 if str(slug).startswith("mk:"):
                     # MKissa does not ship subtitle tracks; use Anikoto's English
                     # subtitle for the same title/episode.
-                    urls = await asyncio.to_thread(_anikoto_subs, anime_title,
-                                                   episode, audio)
+                    extra = await asyncio.to_thread(_anikoto_subs, anime_title,
+                                                    episode, audio)
+                    urls = extra["tracks"]
+                    duration = extra["duration"]
                 else:
                     info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
                     duration = float(info.get("duration") or 0)
