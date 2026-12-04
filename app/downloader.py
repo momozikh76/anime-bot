@@ -20,6 +20,10 @@ log = logging.getLogger("anime-bot")
 _sem = None
 
 
+class SubtitleError(RuntimeError):
+    """The episode has no full-dialogue English subtitle; retrying cannot fix it."""
+
+
 def semaphore():
     global _sem
     if _sem is None:
@@ -655,16 +659,22 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                        f"({got or 0:.0f}s of {expected or 0:.0f}s, "
                                        f"audio={'yes' if audio_ok else 'no'})")
 
-                sub_path = await _subtitle(
-                    info.get("subtitle_tracks") or info.get("subtitles") or [],
-                    final, expected)
-                if (not sub_path and str(slug).startswith("mk:")
-                        and not (info.get("subtitle_tracks") or info.get("subtitles"))):
+                urls = (info.get("subtitle_tracks") or info.get("subtitles") or [])
+                sub_path = await _subtitle(urls, final, expected)
+                if (not sub_path and str(slug).startswith("mk:") and not urls):
                     await _report(progress, "fetching English subtitle")
                     extra = await asyncio.to_thread(_anikoto_subs, anime_title,
                                                     episode, audio)
                     sub_path = await _subtitle(extra["tracks"], final,
                                                extra["duration"] or expected)
+                if not sub_path:
+                    # _subtitle raises SubtitleError when it is sure the full
+                    # dialogue does not exist; a plain None means the tracks could
+                    # not be fetched at all, which a retry may fix.
+                    if not urls:
+                        raise SubtitleError(
+                            "this episode has no English subtitle track")
+                    raise RuntimeError("the English subtitle could not be fetched")
                 soft = False
                 shutil.rmtree(seg_root, ignore_errors=True)
                 if use_x265:
@@ -840,10 +850,12 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
                     duration = float(info.get("duration") or 0)
                     urls = info.get("subtitle_tracks") or info.get("subtitles") or []
                 if not urls:
-                    raise RuntimeError("this episode has no English subtitle track")
+                    raise SubtitleError("this episode has no English subtitle track")
                 path = await _subtitle(urls, target, duration)
                 if not path or not path.exists() or path.stat().st_size < 200:
-                    raise RuntimeError("subtitle download failed")
+                    raise SubtitleError(
+                        "this episode has no full-dialogue English subtitle "
+                        "(only signs/songs or none)")
                 await _report(progress, "subtitle ready")
                 return {"path": str(path), "subs": None, "size": path.stat().st_size,
                         "quality": "srt", "audio": audio}
@@ -860,7 +872,7 @@ def _rm(path: Path):
         pass
 
 
-_SIGNS_LABEL = ("sign", "song", "forced", "typeset", "caption", "sdh", "op/ed")
+_SIGNS_LABEL = ("sign", "song", "forced", "typeset", "op/ed")
 
 
 def _subtitle_candidates(urls) -> list[tuple[str, str]]:
@@ -897,6 +909,8 @@ async def _subtitle(urls, video: Path, duration: float = 0.0) -> Path | None:
     if not duration:
         duration = probe_duration(str(video)) or 0.0
     best = None  # (score, text, cues, label)
+    best_signs = None
+    valid = 0
     for url, label in candidates[:6]:
         try:
             kw = {"timeout": 60, "follow_redirects": True,
@@ -914,21 +928,40 @@ async def _subtitle(urls, video: Path, duration: float = 0.0) -> Path | None:
             cues, chars = _subtitle_stats(text)
             if cues < 2:
                 continue
+            valid += 1
             low = label.lower()
-            penalty = 4000 if any(k in low for k in _SIGNS_LABEL) else 0
-            score = cues * 3 + min(chars, 20000) / 50 - penalty
-            if best is None or score > best[0]:
+            is_signs = any(k in low for k in _SIGNS_LABEL)
+            score = cues * 3 + min(chars, 20000) / 50
+            if is_signs:
+                # A signs/songs track is never a substitute for the dialogue, so it
+                # waits in reserve even when it happens to be longer.
+                if best_signs is None or score > best_signs[0]:
+                    best_signs = (score, text, cues, label)
+            elif best is None or score > best[0]:
                 best = (score, text, cues, label)
         except Exception:
             continue
     if best is None:
+        if best_signs is not None:
+            log.warning("only a signs/songs subtitle exists (%s cues, label=%r); "
+                        "refusing to deliver it as dialogue",
+                        best_signs[2], best_signs[3])
+            raise SubtitleError(
+                "only a signs/songs subtitle exists for this episode, not the "
+                "full dialogue")
+        # Every candidate failed to download (transient), or nothing usable was
+        # found: the caller decides whether a retry makes sense.
         return None
     cues = best[2]
-    need = max(8, int(duration / 35)) if duration else 8
+    # Full dialogue is far denser than a signs/songs track even in a quiet show:
+    # roughly one line every few seconds, so one per 15 s is a safe floor.
+    need = max(10, int(duration / 15)) if duration else 10
     if cues < need:
         log.warning("subtitle looks like signs only (%s cues, need %s, label=%r)",
                     cues, need, best[3])
-        return None
+        raise SubtitleError(
+            "the only English subtitle for this episode looks like signs/songs, "
+            "not the full dialogue")
     target.write_text(best[1], encoding="utf-8")
     log.info("subtitle: %s cues from %r", cues, best[3] or "unnamed track")
     return target

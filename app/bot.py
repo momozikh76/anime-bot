@@ -176,9 +176,11 @@ def back_row(lang: str, target: str, label_fa: str = "🔙 بازگشت",
 
 
 def results_kb(lang: str, results) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(r["title"][:58],
-                                  callback_data=f"anime:{r['slug']}")]
-            for r in (results or [])[:12]]
+    # Telegram rejects the whole message when a callback_data is longer than 64
+    # bytes, and some catalog slugs are longer than that (e.g. a 60-character
+    # title). Buttons therefore carry the position in ud["results"], not the slug.
+    rows = [[InlineKeyboardButton(r["title"][:58], callback_data=f"an:{i}")]
+            for i, r in enumerate((results or [])[:12])]
     rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
                                       callback_data="menu")])
     return kb(rows)
@@ -777,8 +779,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                   reply_markup=main_menu(update.effective_user, lang))
         return
 
-    if data.startswith("anime:"):
-        slug = data.split(":", 1)[1]
+    if data.startswith("an:") or data.startswith("anime:"):
+        # "an:<index>" is what current buttons send; "anime:<slug>" keeps old
+        # messages in a chat working.
+        ref = data.split(":", 1)[1]
+        if data.startswith("an:") and ref.isdigit():
+            results = ud.get("results") or []
+            index = int(ref)
+            if index >= len(results):
+                await q.edit_message_text(
+                    tr(lang, "این نتیجه قدیمی است؛ دوباره جستجو کن.",
+                       "That result is stale; please search again."),
+                    reply_markup=main_menu(update.effective_user, lang))
+                return
+            slug = results[index]["slug"]
+        else:
+            slug = ref
         ud["slug"] = slug
         await q.edit_message_text(tr(lang, "⏳ در حال دریافت قسمت‌ها...",
                                      "⏳ Loading episodes..."))
@@ -1082,15 +1098,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tr(lang, "چیزی پیدا نشد. املای انگلیسی یا نام دیگری را امتحان کن.",
                "Nothing found. Try the English spelling or another title."))
         return
-    rows = []
-    for r in results[:12]:
-        rows.append([InlineKeyboardButton(r["title"][:58], callback_data=f"anime:{r['slug']}")])
-    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"), callback_data="menu")])
     ud["results"] = results[:12]
     ud["query"] = text
     await update.message.reply_text(
         tr(lang, f"🔎 نتایج برای «{escape(text)}»:", f"🔎 Results for “{escape(text)}”:"),
-        parse_mode=ParseMode.HTML, reply_markup=kb(rows))
+        parse_mode=ParseMode.HTML, reply_markup=results_kb(lang, results))
 
 
 async def on_direct_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1616,9 +1628,10 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
     except Exception as exc:
         log.exception("job %s failed", job_id)
         msg = str(exc)[:250]
-        # An encode failure already burned the download and a long GitHub run;
-        # retrying the whole episode three times would only cost hours.
-        tries = 3 if isinstance(exc, encoder.EncodeError) else db.bump_attempt(job_id)
+        # An encode failure already burned the download and a long GitHub run; a
+        # missing full-dialogue subtitle cannot be fixed by downloading again.
+        no_retry = isinstance(exc, (encoder.EncodeError, downloader.SubtitleError))
+        tries = 3 if no_retry else db.bump_attempt(job_id)
         if tries < 3:
             db.update_job(job_id, status="queued", error=msg)
             wait = 45 * tries
@@ -1636,6 +1649,14 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                       "شد. چند دقیقه‌ی دیگر دوباره امتحان کن.",
                       "The download and subtitle were fine, but the x265 encode on "
                       "GitHub failed. Try again in a few minutes.")
+        elif isinstance(exc, downloader.SubtitleError):
+            hint = tr(lang,
+                      "برای این قسمت فقط زیرنویس «علائم و آهنگ» موجود است، نه دیالوگ "
+                      "کامل؛ به‌جای تحویل زیرنویس ناقص، کار متوقف شد. نسخه‌ی زیرنویس "
+                      "(sub) همین قسمت معمولاً دیالوگ کامل دارد.",
+                      "This episode only has a signs/songs subtitle, not the full "
+                      "dialogue, so nothing incomplete was delivered. The sub version "
+                      "of the same episode usually has the full dialogue.")
         await view.finish(
             tr(lang,
                f"❌ <b>این قسمت آماده نشد</b>\n\n"
