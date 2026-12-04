@@ -33,6 +33,30 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("anime-bot")
 
+# One live job task per user, so /cancel and the ❌ button can stop it for real.
+_JOB_TASKS: dict[int, asyncio.Task] = {}
+
+
+def _spawn_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
+               ud: dict, view=None, delay: float = 0.0) -> asyncio.Task:
+    async def runner():
+        if delay:
+            await asyncio.sleep(delay)
+            job = await asyncio.to_thread(db.get_job, job_id)
+            if not job or job["status"] != "queued":
+                return
+        await run_job(app, user_id, job_id, chat_id, message_id, ud, view)
+
+    task = asyncio.create_task(runner(), name=f"job:{job_id}")
+    _JOB_TASKS[user_id] = task
+
+    def _drop(t):
+        if _JOB_TASKS.get(user_id) is t:
+            _JOB_TASKS.pop(user_id, None)
+
+    task.add_done_callback(_drop)
+    return task
+
 TARGET_LABEL = {"telegram": "تلگرام", "drive": "گوگل درایو", "github": "گیت‌هاب"}
 TARGET_LABEL_EN = {"telegram": "Telegram", "drive": "Google Drive", "github": "GitHub"}
 TARGET_HINT = {
@@ -506,8 +530,35 @@ async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = lang_of(update.effective_user.id)
     context.user_data.clear()
+    stopped = _cancel_user_job(update.effective_user.id)
+    if stopped:
+        await update.message.reply_text(
+            tr(lang, "🛑 دانلود لغو شد و هیچ تلاش دوباره‌ای انجام نمی‌شود.",
+                "🛑 Download cancelled; no further retries will run."),
+            reply_markup=main_menu(update.effective_user, lang))
+        return
     await update.message.reply_text(tr(lang, "لغو شد.", "Cancelled."),
                                     reply_markup=main_menu(update.effective_user, lang))
+
+
+def _cancel_user_job(user_id: int) -> bool:
+    """Stop the user's in-flight job, retries included. Returns True if one ran."""
+    task = _JOB_TASKS.pop(user_id, None)
+    if not task or task.done():
+        return False
+    # The flag stops ffmpeg children running in worker threads; the cancel stops
+    # the async side and any pending retry timer.
+    name = task.get_name() or ""
+    if name.startswith("job:"):
+        job_id = name.split(":", 1)[1]
+        downloader.request_cancel(job_id)
+        try:
+            db.update_job(int(job_id), status="cancelled", error="cancelled by user",
+                          finished_at=int(time.time()))
+        except Exception:
+            pass
+    task.cancel()
+    return True
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -683,6 +734,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     lang = lang_of(uid)
     ud["lang"] = lang
+
+    if data == "cancel":
+        stopped = _cancel_user_job(uid)
+        try:
+            await q.edit_message_text(
+                tr(lang,
+                   "🛑 دانلود لغو شد. هیچ تلاش دوباره‌ای انجام نمی‌شود.",
+                   "🛑 Download cancelled. No further retries will run.")
+                if stopped else tr(lang, "چیزی برای لغو نبود.", "Nothing was running."),
+                reply_markup=main_menu(update.effective_user, lang))
+        except Exception:
+            pass
+        return
 
     if data.startswith("lang:"):
         new = "en" if data.split(":")[1].startswith("en") else "fa"
@@ -1200,8 +1264,8 @@ async def start_job(update: Update, context: ContextTypes.DEFAULT_TYPE):
     view = Progress(context.application.bot, q.message.chat_id, q.message.message_id,
                     meta, ud)
     await view.force("queued")
-    asyncio.create_task(run_job(context.application, update.effective_user.id, job_id,
-                                q.message.chat_id, q.message.message_id, dict(ud), view))
+    _spawn_job(context.application, update.effective_user.id, job_id,
+               q.message.chat_id, q.message.message_id, dict(ud), view)
 
 
 def ud_from_job(job: dict) -> dict:
@@ -1218,14 +1282,21 @@ def ud_from_job(job: dict) -> dict:
 
 
 async def _retry_later(app, job_id: int, delay: int):
-    await asyncio.sleep(delay)
+    """Retained for older call sites: schedule a queued job after a delay."""
     job = await asyncio.to_thread(db.get_job, job_id)
-    if not job or job["status"] != "queued":
+    if not job:
         return
     view = Progress(app.bot, job.get("chat_id") or 0, job.get("message_id") or 0,
                     {"title": job.get("anime") or "ویدیو"}, ud_from_job(job))
-    await run_job(app, job["user_id"], job_id, job.get("chat_id") or 0,
-                  job.get("message_id") or 0, ud_from_job(job), view)
+    _spawn_job(app, job["user_id"], job_id, job.get("chat_id") or 0,
+               job.get("message_id") or 0, ud_from_job(job), view, delay=delay)
+
+
+async def _resume_job(app, job: dict):
+    view = Progress(app.bot, job["chat_id"], job.get("message_id") or 0,
+                    {"title": job.get("anime") or "ویدیو"}, ud_from_job(job))
+    _spawn_job(app, job["user_id"], job["id"], job["chat_id"],
+               job.get("message_id") or 0, ud_from_job(job), view)
 
 
 async def send_text(bot, chat_id, text, markup=None, preview=True):
@@ -1433,11 +1504,14 @@ class Progress:
             return
         if text == self.last:
             return
+        markup = kb([[InlineKeyboardButton(
+            self._t("🛑 لغو دانلود", "🛑 Cancel download"), callback_data="cancel")]])
         for attempt in range(3):
             try:
                 await self.bot.edit_message_text(text, chat_id=self.chat_id,
                                                  message_id=self.message_id,
-                                                 parse_mode=ParseMode.HTML)
+                                                 parse_mode=ParseMode.HTML,
+                                                 reply_markup=markup)
                 self.last = text
                 self.last_sent = now
                 return
@@ -1542,6 +1616,17 @@ def details_card(res, ud, kind, parts=None, link=None, target=None, note="") -> 
 
 async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                   ud: dict, view: Progress | None = None):
+    # A fresh try must not inherit an old /cancel flag (a retry reuses the job id).
+    downloader.clear_cancel(job_id)
+    token = downloader.bind_job(job_id)
+    try:
+        await _run_job_inner(app, user_id, job_id, chat_id, message_id, ud, view)
+    finally:
+        downloader.unbind_job(token)
+
+
+async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_id: int,
+                         ud: dict, view: Progress | None = None):
     bot = app.bot
     lang = ud.get("lang") or lang_of(user_id)
     ud["lang"] = lang
@@ -1633,12 +1718,13 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                              tr(lang, "زیرنویس انگلیسی", "English subtitle")
                              + f" — {Path(res['path']).stem}")
         elif target == "drive":
+            pruned = {"b": 0}
             try:
-                info = await _upload_drive(res, edit)
+                info = await _upload_drive(res, edit, pruned)
                 link = info.get("link")
             except gdrive.DriveQuotaError:
-                # Google Drive's free 15 GB is full. Rather than fail the episode,
-                # deliver it to the GitHub archive and say so plainly.
+                # Google Drive's free 15 GB is full and nothing old was left to
+                # remove. Rather than fail the episode, deliver it to GitHub.
                 if not GITHUB_TOKEN:
                     raise
                 await edit(tr(lang,
@@ -1649,11 +1735,21 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                 target = "github"
                 drive_note = tr(
                     lang,
-                    "ℹ️ فضای رایگان گوگل درایو (۱۵ گیگابایت) پر بود، بنابراین این قسمت "
-                    "به‌جای درایو در گیت‌هاب آرشیو شد. برای آزاد کردن درایو، فایل‌های "
-                    "قدیمی را پاک کن.",
-                    "ℹ️ Your free Google Drive (15 GB) was full, so this episode was "
-                    "archived on GitHub instead. Delete old Drive files to free space.")
+                    "ℹ️ فضای رایگان گوگل درایو (۱۵ گیگابایت) کامل پر بود و فایل قدیمی‌ای "
+                    "هم برای پاک کردن نمانده بود، بنابراین این قسمت در گیت‌هاب آرشیو شد.",
+                    "ℹ️ Your free Google Drive (15 GB) was completely full with nothing "
+                    "left to remove, so this episode was archived on GitHub instead.")
+            if pruned["b"]:
+                # The bot made room by deleting its own oldest uploads; say so,
+                # because the user's older episodes may no longer be there.
+                drive_note = tr(
+                    lang,
+                    "ℹ️ گوگل درایو پر بود، بنابراین قدیمی‌ترین قسمت‌های همین ربات "
+                    "خودکار پاک شدند تا این قسمت جا شود. فایل‌های دیگر حسابت دست "
+                    "نخورده‌اند.",
+                    "ℹ️ Google Drive was full, so the oldest episodes this bot had "
+                    "uploaded were removed automatically to make room. Nothing else "
+                    "in your account was touched.")
         elif target == "github":
             info = await _upload_github(res, meta, ud, edit)
             link = info.get("link")
@@ -1705,19 +1801,51 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         await view.finish(
             details_card(res, ud, kind, parts=parts, link=link, target=target, note=note),
             markup=kb(markup))
+    except asyncio.CancelledError:
+        # /cancel kills the task; the flag also stops any worker-thread child.
+        downloader.request_cancel(job_id)
+        db.update_job(job_id, status="cancelled", error="cancelled by user",
+                      finished_at=int(time.time()))
+        await view.finish(
+            tr(lang,
+               f"🛑 <b>لغو شد</b>\n\n🎬 {escape(meta.get('title', ''))} — "
+               f"قسمت {ud.get('episode')}\n\nهیچ بخشی از این دانلود ادامه پیدا نمی‌کند.",
+               f"🛑 <b>Cancelled</b>\n\n🎬 {escape(meta.get('title', ''))} — "
+               f"episode {ud.get('episode')}\n\nNothing from this download continues."),
+            markup=kb([[InlineKeyboardButton(tr(lang, "🔁 دوباره", "🔁 Retry"),
+                                             callback_data=f"ep:{ud.get('episode')}")],
+                       [InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                             callback_data="menu")]]))
+        raise
     except Exception as exc:
         log.exception("job %s failed", job_id)
         msg = str(exc)[:250]
+        if isinstance(exc, downloader.Canceled):
+            db.update_job(job_id, status="cancelled", error="cancelled by user",
+                          finished_at=int(time.time()))
+            await view.finish(
+                tr(lang,
+                   f"🛑 <b>لغو شد</b>\n\n🎬 {escape(meta.get('title', ''))} — "
+                   f"قسمت {ud.get('episode')}\n\nهیچ بخشی از این دانلود ادامه پیدا نمی‌کند.",
+                   f"🛑 <b>Cancelled</b>\n\n🎬 {escape(meta.get('title', ''))} — "
+                   f"episode {ud.get('episode')}\n\nNothing from this download continues."),
+                markup=kb([[InlineKeyboardButton(tr(lang, "🔁 دوباره", "🔁 Retry"),
+                                                 callback_data=f"ep:{ud.get('episode')}")],
+                           [InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                                 callback_data="menu")]]))
+            return
         # An encode failure already burned the download and a long GitHub run; a
         # missing full-dialogue subtitle cannot be fixed by downloading again.
-        no_retry = isinstance(exc, (encoder.EncodeError, downloader.SubtitleError))
+        no_retry = isinstance(exc, (encoder.EncodeError, downloader.SubtitleError,
+                                    downloader.CdnBlocked))
         tries = 3 if no_retry else db.bump_attempt(job_id)
         if tries < 3:
             db.update_job(job_id, status="queued", error=msg)
             wait = 45 * tries
             await edit(tr(lang, f"⚠️ مشکلی پیش آمد؛ {wait} ثانیه‌ی دیگر دوباره تلاش می‌کنم...",
                           f"⚠️ Something went wrong; retrying in {wait} seconds..."))
-            asyncio.create_task(_retry_later(app, job_id, wait))
+            # Registered like any other job task, so /cancel also stops the wait.
+            _spawn_job(app, user_id, job_id, chat_id, message_id, ud, view, delay=wait)
             return
         db.update_job(job_id, status="failed", error=msg[:400], finished_at=int(time.time()))
         hint = tr(lang,
@@ -1737,6 +1865,17 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                       "This episode only has a signs/songs subtitle, not the full "
                       "dialogue, so nothing incomplete was delivered. The sub version "
                       "of the same episode usually has the full dialogue.")
+        elif isinstance(exc, downloader.CdnBlocked):
+            mins = max(1, downloader.cdn_cooldown_left() // 60)
+            hint = tr(lang,
+                      "سرورِ منبع، اتصال این سرور را موقتاً مسدود کرده (محافظ ضد ربات). "
+                      f"خودکار تا حدود {mins} دقیقه‌ی دیگر دوباره امتحان می‌شود؛ لطفاً در "
+                      "این فاصله درخواست تازه نزن، چون فقط مسدودسازی را طولانی می‌کند. "
+                      "اگر عجله داری، نسخه‌ی x264 یا کیفیت ۴۸۰p را انتخاب کن.",
+                      "The source's anti-bot shield is temporarily refusing this server. "
+                      f"It retries automatically in about {mins} minute(s); please do not "
+                      "start new requests meanwhile, since that only extends the block. "
+                      "If you need it now, pick x264 or 480p.")
         elif (isinstance(exc, downloader.DiskFullError)
               or "no space left" in msg.lower()):
             hint = tr(lang,
@@ -1774,7 +1913,7 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
             downloader.cleanup_job_dir(job_id)
 
 
-async def _upload_drive(res, edit):
+async def _upload_drive(res, edit, pruned=None):
     pct = {"v": 0, "done": False}
 
     async def ticker():
@@ -1784,9 +1923,12 @@ async def _upload_drive(res, edit):
 
     task = asyncio.create_task(ticker())
     try:
-        return await asyncio.to_thread(
+        info = await asyncio.to_thread(
             gdrive.upload, res["path"],
             progress=lambda p: pct.__setitem__("v", int(p)))
+        if pruned is not None:
+            pruned["b"] = int(info.get("pruned") or 0)
+        return info
     finally:
         pct["done"] = True
         task.cancel()
@@ -1939,10 +2081,8 @@ async def _startup(app: Application):
                           finished_at=int(time.time()))
             continue
         log.info("resuming job %s (%s E%s)", job["id"], job.get("anime"), job.get("episode"))
-        view = Progress(app.bot, job["chat_id"], job.get("message_id") or 0,
-                        {"title": job.get("anime") or "ویدیو"}, ud_from_job(job))
-        asyncio.create_task(run_job(app, job["user_id"], job["id"], job["chat_id"],
-                                    job.get("message_id") or 0, ud_from_job(job), view))
+        _spawn_job(app, job["user_id"], job["id"], job["chat_id"],
+                   job.get("message_id") or 0, ud_from_job(job))
 
     await _probe_source()
     asyncio.create_task(_housekeeping())

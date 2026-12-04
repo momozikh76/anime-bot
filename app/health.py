@@ -122,6 +122,19 @@ class _Health(BaseHTTPRequestHandler):
                     info["bench"] = encoder.bench_transfer(int(bench))
                 except Exception as exc:
                     info["bench"] = {"error": str(exc)[:200]}
+            probe = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                     .get("probe") or [""])[0].strip()
+            if probe:
+                # Fetch one real video segment from here. This is the single fact
+                # that decides whether a download can work: does the CDN answer
+                # this host, or is it a Cloudflare wall aimed at our address?
+                try:
+                    from . import downloader
+                    info["probe"] = downloader.probe_stream()
+                    info["probe"]["cdn_cooldown_s"] = downloader.cdn_cooldown_left()
+                    info["probe"]["impersonate"] = downloader.has_impersonate()
+                except Exception as exc:
+                    info["probe"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
             body = json.dumps(info).encode()
             self._send(200, body, "application/json")
             return

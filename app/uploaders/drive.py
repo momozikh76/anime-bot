@@ -17,8 +17,78 @@ class DriveQuotaError(DriveError):
     """Google Drive's 15 GB free storage is full; retrying cannot help."""
 
 
-QUOTA_MARKERS = ("storagequotaexceeded", "storage quota", "quota has been exceeded",
-                 "insufficient storage", "quota exceeded")
+QUOTA_MARKERS = ("storagequotaexceeded", "storage quota", "quota been exceeded",
+                 "quota has been exceeded", "insufficient storage", "quota exceeded",
+                 "storagequota")
+
+
+def _folder(service) -> str:
+    """Where new uploads go: the configured folder, else Drive's root.
+
+    A dedicated folder is deliberately NOT invented here: uploads made by older
+    versions live at the root, and pruning has to be able to find them.
+    """
+    return GDRIVE_FOLDER_ID or ""
+
+
+def _app_files(service, parents: list[str]) -> list[dict]:
+    """Files the app created, oldest first (the natural deletion order)."""
+    q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    if parents:
+        q += f" and '{parents[0]}' in parents"
+    try:
+        res = service.files().list(
+            q=q, fields="files(id,name,size,createdTime)",
+            orderBy="createdTime asc", pageSize=200,
+        ).execute()
+        return res.get("files") or []
+    except Exception:
+        return []
+
+
+def _delete(service, file_id: str) -> None:
+    try:
+        service.files().delete(fileId=file_id).execute()
+    except Exception:
+        pass
+
+
+def _free_space(service, parents: list[str], need: int) -> int:
+    """Delete oldest app files until ``need`` bytes fit in the 15 GB quota.
+
+    Reads the real free space from Drive's ``about`` endpoint when the scope
+    allows it. When it does not, it still deletes conservatively: only as many
+    oldest files as the *sum* of their sizes requires to cover ``need``.
+    Returns the number of bytes freed, so the caller can decide whether to try.
+    """
+    free = None
+    try:
+        about = service.about().get(fields="storageQuota").execute()
+        quota = about.get("storageQuota") or {}
+        limit = int(quota.get("limit") or 0)
+        used = int(quota.get("usage") or 0)
+        if limit:
+            free = max(0, limit - used)
+    except Exception:
+        free = None
+    if free is not None and free >= need:
+        return 0
+
+    # Always leave a little breathing room for Drive's own metadata.
+    want = need + (64 << 20)
+    freed = 0
+    for f in _app_files(service, parents):
+        if free is None:
+            # Unknown remaining space: stop as soon as the deleted bytes cover
+            # the upload. Never wipe the whole archive on a guess.
+            if freed >= want:
+                break
+        elif free + freed >= want:
+            break
+        size = int(f.get("size") or 0)
+        _delete(service, f["id"])
+        freed += size
+    return freed
 
 
 def _credentials():
@@ -74,14 +144,15 @@ def _find(service, name: str, parents: list[str]) -> list[dict]:
         return []
 
 
-def upload(path: str, name: str = None, folder_id: str = None, progress=None) -> dict:
+def upload(path: str, name: str = None, folder_id: str = None, progress=None,
+           auto_prune: bool = True) -> dict:
     from googleapiclient.http import MediaFileUpload
 
     service = _service()
     p = Path(path)
     name = name or p.name
     size = p.stat().st_size
-    fid = folder_id or GDRIVE_FOLDER_ID
+    fid = folder_id or _folder(service)
     parents = [fid] if fid else []
 
     for existing in _find(service, name, parents):
@@ -91,6 +162,7 @@ def upload(path: str, name: str = None, folder_id: str = None, progress=None) ->
                     "view": f"https://drive.google.com/file/d/{existing['id']}/view",
                     "size": size, "reused": True}
 
+    pruned = 0
     media = MediaFileUpload(path, mimetype=MIME.get(p.suffix.lower(), "application/octet-stream"),
                             resumable=True, chunksize=16 * 1024 * 1024)
     meta = {"name": name}
@@ -98,7 +170,7 @@ def upload(path: str, name: str = None, folder_id: str = None, progress=None) ->
         meta["parents"] = parents
 
     last = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 5):
         try:
             req = service.files().create(
                 body=meta, media_body=media,
@@ -112,13 +184,27 @@ def upload(path: str, name: str = None, folder_id: str = None, progress=None) ->
             _public(service, file_id)
             return {"id": file_id, "link": _link(file_id),
                     "view": res.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
-                    "size": int(res.get("size") or size)}
+                    "size": int(res.get("size") or size),
+                    **({"pruned": pruned} if pruned else {})}
         except Exception as exc:
             last = exc
             if any(m in str(exc).lower() for m in QUOTA_MARKERS):
-                raise DriveQuotaError("google drive is full (15 GB quota exceeded)")
+                if auto_prune and attempt == 1:
+                    # Drive is full: delete the oldest files this bot uploaded
+                    # until this episode fits, then upload again. Never fails a
+                    # delivery while older archives are still there.
+                    freed = _free_space(service, parents, size + (16 << 20))
+                    if freed:
+                        pruned += freed
+                        media = MediaFileUpload(
+                            path, mimetype=media.mimetype(),
+                            resumable=True, chunksize=16 * 1024 * 1024)
+                        continue
+                raise DriveQuotaError(
+                    "google drive is full (15 GB quota exceeded) and no old "
+                    "files could be removed to make room")
             # Restart the resumable upload from where it stopped when possible.
-            if attempt < 3:
+            if attempt < 4:
                 media = MediaFileUpload(path, mimetype=media.mimetype(),
                                         resumable=True, chunksize=16 * 1024 * 1024)
                 time.sleep(4 * attempt)

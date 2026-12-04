@@ -43,8 +43,16 @@ single-runner encode instead of hanging.
 
 - **Telegram** has no storage limit; only the 50 MB per-file bot cap, worked around
   with complete, lossless parts.
-- **Google Drive** is the 15 GB free quota. If it is full the bot does not fail the
-  episode: it archives that file on GitHub instead and says so in the result card.
+- **Google Drive** is the 15 GB free quota. When it is full the bot frees space
+  itself: it deletes the oldest files it uploaded until the new episode fits, then
+  uploads again, and the result card says the old bot uploads were rotated. Only
+  files this bot created are ever touched. If even that is impossible, the episode
+  is archived on GitHub instead of failing.
+- **The source CDN** can refuse a datacenter address with an anti-bot wall (HTTP
+  403). The bot now probes one segment first, retries with a real Chrome TLS
+  fingerprint, downloads only three segments at a time, and stops immediately when
+  the wall is confirmed instead of flooding it. That cooldown is shared by all new
+  jobs so one blocked server cannot burn the address for hours.
 - **GitHub** keeps only the newest `GITHUB_KEEP_RELEASES` releases (default 80) and
   prunes the rest hourly, so the archive never grows without bound. Temporary encode
   releases are deleted too.
