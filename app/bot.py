@@ -488,9 +488,23 @@ LOGIN_INTRO = (
 )
 
 
+def _login_input_ok(step: str, text: str) -> bool:
+    """Only accept input that matches the current login step."""
+    if step == "id":
+        return bool(text) and text.isdigit()
+    if step == "hash":
+        return bool(re.fullmatch(r"[0-9a-fA-F]{20,80}", text))
+    if step == "phone":
+        return bool(re.fullmatch(r"\+?\d{6,18}", re.sub(r"[\s\-()]", "", text)))
+    return True
+
+
 async def begin_login(chat_id, context, via_button=False):
     context.user_data["login_step"] = "id"
-    await context.bot.send_message(chat_id, LOGIN_INTRO, parse_mode=ParseMode.HTML)
+    await context.bot.send_message(
+        chat_id, LOGIN_INTRO, parse_mode=ParseMode.HTML,
+        reply_markup=kb([[InlineKeyboardButton("✖️ لغو / Cancel",
+                                               callback_data="cancel_login")]]))
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -649,6 +663,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_menu(update.effective_user, lang))
             return
         await begin_login(q.message.chat_id, context)
+        return
+
+    if data == "cancel_login":
+        ud.pop("login_step", None)
+        try:
+            await tguser.cancel_login()
+        except Exception:
+            pass
+        await q.edit_message_text(
+            tr(lang, "ورود تک‌فایل لغو شد. جستجو را ادامه بده.",
+                "Single-file login cancelled. You can search again."),
+            reply_markup=main_menu(update.effective_user, lang))
         return
 
     if data == "search":
@@ -981,15 +1007,31 @@ async def confirm(q, ud):
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("login_step"):
-        await handle_login_text(update, context)
-        return
+    ud = context.user_data
+    text = (update.message.text or "").strip()
+    # A half-finished single-file login must never swallow a normal message:
+    # only input that actually looks like api_id/api_hash/phone continues it.
+    if ud.get("login_step"):
+        if _login_input_ok(ud["login_step"], text):
+            await handle_login_text(update, context)
+            return
+        ud.pop("login_step", None)
+        try:
+            await tguser.cancel_login()
+        except Exception:
+            pass
+        await update.message.reply_text(
+            tr(lang_of(update.effective_user.id),
+               "ورود تک‌فایل لغو شد (ورودی با مرحله‌ی ورود نمی‌خواند). "
+               "حالا پیامت را به‌عنوان جستجو پردازش می‌کنم…",
+               "Single-file login cancelled (that input did not match the login "
+               "step). Treating your message as a search…"))
     if not await guard(update, context):
         return
-    ud = context.user_data
     lang = lang_of(update.effective_user.id)
     ud["lang"] = lang
-    text = (update.message.text or "").strip()
+    if not text:
+        return
     mode = ud.get("mode")
 
     if text.startswith("http"):
