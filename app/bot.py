@@ -291,11 +291,13 @@ async def show_qualities(q, ud, lang):
     if X265:
         text += tr(
             lang,
-            "\n\n🧬 همه‌ی ویدیوها با کدک <b>x265 (HEVC)</b> ساخته می‌شوند: حجم "
-            "۴۰ تا ۶۰ درصد کمتر با همان کیفیت.\n"
+            "\n\n🧬 همه‌ی ویدیوها با کدک <b>x265 (HEVC)</b> ساخته می‌شوند: "
+            "معمولاً ۲۰ تا ۵۰ درصد کم‌حجم‌تر با همان کیفیت دیداری (هرچه منبع "
+            "بیت‌ریت بالاتری داشته باشد، کاهش بیشتر است).\n"
             "⏳ ساخت هر قسمت ۲۰ تا ۶۰ دقیقه طول می‌کشد؛ ربات پیشرفت را نشان می‌دهد.",
-            "\n\n🧬 Every video is encoded to <b>x265 (HEVC)</b>: 40–60% smaller "
-            "with the same quality.\n"
+            "\n\n🧬 Every video is encoded to <b>x265 (HEVC)</b>: typically 20–50% "
+            "smaller with the same visual quality (the higher the source bitrate, "
+            "the bigger the saving).\n"
             "⏳ Each episode takes 20–60 minutes to encode; the bot shows progress.")
     await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
 
