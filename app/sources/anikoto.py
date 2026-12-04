@@ -96,12 +96,41 @@ def live_host() -> str:
     raise SourceError("no anikoto mirror reachable")
 
 
+def _search_page(host: str, query: str, page: int = 1) -> str:
+    """Search one mirror. A challenge page answers 200 but has no result cards."""
+    with _client(20) as c:
+        r = c.get(f"{host}/filter", params={"keyword": query, "page": page})
+        if r.status_code < 400 and 'id="list-items"' in r.text:
+            return r.text
+    with _client(20) as c:
+        r = c.get(f"{host}/search", params={"keyword": query})
+        return r.text
+
+
 def search(query: str, page: int = 1) -> list[dict]:
-    html = _request("/filter", params={"keyword": query, "page": page})
-    if 'id="list-items"' not in html:
-        html = _request("/search", params={"keyword": query})
-    out = _parse_results(html, exclude=query)
-    return out
+    """Return result cards from the first mirror that really answers with results.
+
+    Some mirrors sit behind a bot wall: they reply 200 with a challenge page that
+    still mentions the site name, so "first page that looks like the site" is not
+    enough. Only a page containing result cards counts as a working search.
+    """
+    last = None
+    for host in _hosts():
+        try:
+            html = _search_page(host, query, page)
+            if not looks_like_site(html):
+                db.cache_set(f"anikoto:dead:{host}", "1")
+                last = SourceError(f"{host} is not serving the site")
+                continue
+            out = _parse_results(html, exclude=query)
+            if out:
+                if db.cache_get("anikoto:host", ttl=3600) != host:
+                    db.cache_set("anikoto:host", host)
+                return out
+            last = SourceError(f"{host} returned no results")
+        except Exception as exc:
+            last = exc
+    return []
 
 
 def _parse_results(html: str, exclude: str = "") -> list[dict]:

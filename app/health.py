@@ -108,6 +108,10 @@ class _Health(BaseHTTPRequestHandler):
                 info["free_gb"] = round(downloader.free_gb(), 1)
             except Exception as exc:
                 info["error"] = str(exc)[:200]
+            query = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                     .get("q") or [""])[0].strip()
+            if query:
+                info["search"] = _probe_search(query)
             body = json.dumps(info).encode()
             self._send(200, body, "application/json")
             return
@@ -122,6 +126,43 @@ class _Health(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+def _probe_search(query: str) -> dict:
+    """Report what this machine can actually see for a search term.
+
+    Free hosts sometimes block a datacenter's address without blocking the CDN,
+    and that looks like "search is broken" from the chat. This shows the truth.
+    """
+    out = {"query": query, "mirrors": [], "mkissa": {}, "combined": 0}
+    try:
+        from .sources import anikoto
+        for host in anikoto._hosts():
+            row = {"host": host}
+            try:
+                html = anikoto._search_page(host, query)
+                row["status_len"] = len(html)
+                row["site_markers"] = anikoto.looks_like_site(html)
+                results = anikoto._parse_results(html, exclude=query)
+                row["items"] = len(results)
+                row["first"] = results[0]["title"][:60] if results else ""
+            except Exception as exc:
+                row["error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+            out["mirrors"].append(row)
+    except Exception as exc:
+        out["anikoto_error"] = str(exc)[:150]
+    try:
+        from .sources import mkissa
+        out["mkissa"]["blocked"] = mkissa.blocked()
+        try:
+            results = mkissa.search(query)
+            out["mkissa"]["items"] = len(results)
+            out["mkissa"]["first"] = results[0]["title"][:60] if results else ""
+        except Exception as exc:
+            out["mkissa"]["error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+    except Exception as exc:
+        out["mkissa"]["error"] = str(exc)[:150]
+    return out
 
 
 def _self_ping(url: str, every: int = 300):

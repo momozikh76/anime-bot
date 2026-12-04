@@ -598,12 +598,15 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                        f"({got or 0:.0f}s of {expected or 0:.0f}s, "
                                        f"audio={'yes' if audio_ok else 'no'})")
 
-                sub_path = await _subtitle(info.get("subtitles") or [], final)
-                if not sub_path and str(slug).startswith("mk:"):
+                sub_path = await _subtitle(
+                    info.get("subtitle_tracks") or info.get("subtitles") or [],
+                    final, expected)
+                if (not sub_path and str(slug).startswith("mk:")
+                        and not (info.get("subtitle_tracks") or info.get("subtitles"))):
                     await _report(progress, "fetching English subtitle")
                     extra = await asyncio.to_thread(_anikoto_subs, anime_title,
                                                     episode, audio)
-                    sub_path = await _subtitle(extra, final)
+                    sub_path = await _subtitle(extra, final, expected)
                 soft = False
                 if sub_path:
                     soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
@@ -636,7 +639,9 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                             "-o", str(final),
                             *_headers(finfo["referer"]), finfo["url"]])
                 if _complete(final, float(fstreams.get("duration") or 0), True):
-                    sub_path = await _subtitle(finfo.get("subtitles") or [], final)
+                    sub_path = await _subtitle(
+                        finfo.get("subtitle_tracks") or finfo.get("subtitles") or [],
+                        final, float(fstreams.get("duration") or 0))
                     soft = False
                     if sub_path:
                         soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
@@ -723,6 +728,9 @@ def _anikoto_subs(anime_title: str, episode: int, audio: str) -> list[str]:
                 if episode not in nums:
                     continue
                 info = anikoto_native.resolve(result["slug"], episode, audio)
+                tracks = info.get("subtitle_tracks") or []
+                if tracks:
+                    return tracks
                 if info.get("subtitles"):
                     return info["subtitles"]
             except Exception:
@@ -746,6 +754,7 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
                 await asyncio.sleep(3 * attempt)
             try:
                 await _report(progress, "fetching subtitles")
+                duration = 0.0
                 if str(slug).startswith("mk:"):
                     # MKissa does not ship subtitle tracks; use Anikoto's English
                     # subtitle for the same title/episode.
@@ -753,10 +762,11 @@ async def download_subtitles(anime_title: str, slug: str, episode: int, audio: s
                                                    episode, audio)
                 else:
                     info = await asyncio.to_thread(anikoto_native.resolve, slug, episode, audio)
-                    urls = info.get("subtitles") or []
+                    duration = float(info.get("duration") or 0)
+                    urls = info.get("subtitle_tracks") or info.get("subtitles") or []
                 if not urls:
                     raise RuntimeError("this episode has no English subtitle track")
-                path = await _subtitle(urls, target)
+                path = await _subtitle(urls, target, duration)
                 if not path or not path.exists() or path.stat().st_size < 200:
                     raise RuntimeError("subtitle download failed")
                 await _report(progress, "subtitle ready")
@@ -775,11 +785,44 @@ def _rm(path: Path):
         pass
 
 
-async def _subtitle(urls: list[str], video: Path) -> Path | None:
-    if not urls:
+_SIGNS_LABEL = ("sign", "song", "forced", "typeset", "caption", "sdh", "op/ed")
+
+
+def _subtitle_candidates(urls) -> list[tuple[str, str]]:
+    items = []
+    for u in urls or []:
+        if isinstance(u, dict):
+            url, label = u.get("url") or "", u.get("label") or ""
+        else:
+            url, label = str(u), ""
+        if url:
+            items.append((url, label))
+    return items
+
+
+def _subtitle_stats(text: str) -> tuple[int, int]:
+    cues = text.count(" --> ")
+    chars = sum(len(line.strip()) for line in text.splitlines()
+                if line.strip() and "-->" not in line and not line.strip().isdigit())
+    return cues, chars
+
+
+async def _subtitle(urls, video: Path, duration: float = 0.0) -> Path | None:
+    """Download every English track and keep the full-dialogue one.
+
+    Providers often ship a "signs/songs" track next to the dialogue track, and
+    the first URL is not always the right one. Tracks are scored by cue count,
+    and a track that only covers on-screen text is refused instead of being
+    delivered as if it were a complete translation.
+    """
+    candidates = _subtitle_candidates(urls)
+    if not candidates:
         return None
     target = video.with_suffix(".srt")
-    for url in urls[:2]:
+    if not duration:
+        duration = probe_duration(str(video)) or 0.0
+    best = None  # (score, text, cues, label)
+    for url, label in candidates[:6]:
         try:
             kw = {"timeout": 60, "follow_redirects": True,
                   "headers": {"Referer": "https://megaplay.buzz/", "User-Agent": UA}}
@@ -787,14 +830,33 @@ async def _subtitle(urls: list[str], video: Path) -> Path | None:
                 kw["proxy"] = PROXY
             with httpx.Client(**kw) as c:
                 text = c.get(url).text
-            if text.strip().startswith("WEBVTT") or "-->" in text:
-                if text.strip().startswith("WEBVTT"):
-                    text = vtt_to_srt(text)
-                target.write_text(text, encoding="utf-8")
-                return target
+            if not text:
+                continue
+            if text.strip().startswith("WEBVTT"):
+                text = vtt_to_srt(text)
+            if "-->" not in text:
+                continue
+            cues, chars = _subtitle_stats(text)
+            if cues < 2:
+                continue
+            low = label.lower()
+            penalty = 4000 if any(k in low for k in _SIGNS_LABEL) else 0
+            score = cues * 3 + min(chars, 20000) / 50 - penalty
+            if best is None or score > best[0]:
+                best = (score, text, cues, label)
         except Exception:
             continue
-    return None
+    if best is None:
+        return None
+    cues = best[2]
+    need = max(8, int(duration / 35)) if duration else 8
+    if cues < need:
+        log.warning("subtitle looks like signs only (%s cues, need %s, label=%r)",
+                    cues, need, best[3])
+        return None
+    target.write_text(best[1], encoding="utf-8")
+    log.info("subtitle: %s cues from %r", cues, best[3] or "unnamed track")
+    return target
 
 
 def vtt_to_srt(vtt: str) -> str:

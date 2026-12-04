@@ -191,18 +191,32 @@ def _title_key(title: str) -> str:
 async def search_all(query: str) -> list[dict]:
     """Search both catalogs; Anikoto first because it is the most reliable to play."""
     an, errors = [], []
-    try:
-        an = await asyncio.to_thread(anikoto.search, query)
-    except Exception as exc:
-        log.warning("anikoto search failed: %s", exc)
-        errors.append(exc)
-    mk = []
-    if not mkissa.blocked():
+    # A very long title can miss the site's own search; a shorter keyword phrase
+    # finds the same show, and ranking puts the exact title first anyway.
+    words = [w for w in re.findall(r"[A-Za-z0-9']+", query)
+             if w.lower() not in ("the", "a", "an")]
+    short = " ".join(words[:5])
+    queries = [query] + ([short] if short and short.lower() != query.lower() else [])
+    for q in queries:
         try:
-            mk = await asyncio.to_thread(mkissa.search, query)
+            an = await asyncio.to_thread(anikoto.search, q)
+        except Exception as exc:
+            log.warning("anikoto search failed: %s", exc)
+            errors.append(exc)
+            an = []
+        if an:
+            break
+    mk = []
+    # Search still works while episode endpoints are paused, so never skip it here.
+    for q in queries:
+        try:
+            mk = await asyncio.to_thread(mkissa.search, q)
         except Exception as exc:
             log.warning("mkissa search failed: %s", exc)
             errors.append(exc)
+            mk = []
+        if mk:
+            break
     out, seen = [], set()
     for item in an + mk:
         key = _title_key(item.get("title"))

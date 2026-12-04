@@ -25,6 +25,16 @@ class ExtractError(Exception):
     pass
 
 
+# English tracks that only cover on-screen text / songs are useless for a viewer
+# who needs the dialogue, so they are ranked last and never win a tie.
+_SIGNS = ("sign", "song", "forced", "typeset", "caption", "sdh", "op/ed")
+
+
+def _track_rank(label: str) -> int:
+    low = (label or "").lower()
+    return 1 if any(k in low for k in _SIGNS) else 0
+
+
 def _client(timeout=25):
     kw = {"timeout": timeout, "headers": HEADERS, "follow_redirects": True}
     if PROXY:
@@ -153,14 +163,23 @@ def manifest(link_id: str) -> dict:
             url = _decrypt(payload["enc"], js)
         else:
             raise ExtractError("no source in payload")
-        subs = []
+        subs, tracks = [], []
+        seen = set()
         for t in payload.get("tracks") or []:
-            label = (t.get("label") or "").lower()
-            if t.get("file") and label.startswith("english"):
-                subs.append(t["file"])
+            label = (t.get("label") or "").strip()
+            file = t.get("file") or ""
+            if not file or "english" not in label.lower() or file in seen:
+                continue
+            seen.add(file)
+            tracks.append({"url": file, "label": label})
+        # Dialogue tracks first, signs/songs last: callers that only take the first
+        # URL must still get the full conversation, not the on-screen typesetting.
+        tracks.sort(key=lambda t: _track_rank(t["label"]))
+        subs = [t["url"] for t in tracks]
     if not url:
         raise ExtractError("empty manifest url")
-    return {"url": url, "referer": MEGA_REFERER, "subtitles": subs}
+    return {"url": url, "referer": MEGA_REFERER, "subtitles": subs,
+            "subtitle_tracks": tracks}
 
 
 def resolve(slug: str, ep: int, audio: str, skip: str | None = None) -> dict:
