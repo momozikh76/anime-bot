@@ -499,9 +499,16 @@ async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: 
         sem.release()
     try:
         await _report(progress, "x265 preparing")
-        encoded = await encoder.encode(
-            source, subtitle, target.name, tag, int(quality), expected, progress,
-            crf=X265_CRF.get(quality, 26), preset=X265_PRESET)
+        try:
+            encoded = await encoder.encode(
+                source, subtitle, target.name, tag, int(quality), expected, progress,
+                crf=X265_CRF.get(quality, 26), preset=X265_PRESET)
+        except encoder.EncodeError:
+            raise
+        except Exception as exc:
+            # A broken upload/dispatch must not send the job through three fresh
+            # downloads; the verified source cannot fix a GitHub-side problem.
+            raise encoder.EncodeError(f"x265 setup failed: {exc}")
         info = describe(str(encoded))
         if (info.get("vcodec") or "").lower() != "hevc":
             _rm(encoded)
@@ -523,6 +530,7 @@ async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: 
         _rm(source)
         return target, bool(subtitle and Path(subtitle).exists())
     finally:
+        await asyncio.to_thread(encoder.drop_release, tag)
         if sem is not None:
             await sem.acquire()
 

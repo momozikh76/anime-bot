@@ -1682,9 +1682,12 @@ async def _upload_github(res, meta, ud, edit):
     episode = int(ud.get("episode") or 1)
     tag = (f"{meta.get('slug')}-e{episode:03d}-"
            f"{ud.get('audio', 'sub')}-{ud.get('quality', '720')}p")
+    codec = ""
+    if (downloader.describe(res.get("path") or "").get("vcodec") or "").lower() == "hevc":
+        codec = "x265"
     pretty = downloader.episode_name(
         meta.get("title", ""), episode, ud.get("audio", "sub"),
-        ud.get("quality", "720")) + (Path(res["path"]).suffix or ".mp4")
+        ud.get("quality", "720"), codec=codec) + (Path(res["path"]).suffix or ".mp4")
     task = asyncio.create_task(ticker())
     try:
         info = await asyncio.to_thread(

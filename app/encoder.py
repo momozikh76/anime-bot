@@ -46,7 +46,10 @@ def _headers() -> dict:
 def _owner() -> str:
     global _owner_cache
     if _owner_cache is None:
-        _owner_cache = gh._whoami()
+        try:
+            _owner_cache = gh._whoami()
+        except Exception as exc:
+            raise EncodeError(f"GitHub auth failed: {exc}")
     return _owner_cache
 
 
@@ -122,6 +125,11 @@ def _delete_release(tag: str) -> None:
                             headers=_headers(), timeout=60)
     except Exception:
         pass
+
+
+def drop_release(tag: str) -> None:
+    """Remove the temporary release once the caller accepted the file."""
+    _delete_release(tag)
 
 
 def sweep(max_age_hours: float = 6.0) -> int:
@@ -252,7 +260,6 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
     dest = Path(DOWNLOAD_DIR) / tag / out_name
     last: Exception | None = None
     total = max(1, attempts)
-    ok = False
     try:
         for attempt in range(1, total + 1):
             try:
@@ -262,12 +269,10 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                     await asyncio.to_thread(_dispatch, payload)
                     await _say(progress, "x265 queued on GitHub")
                     asset = await _wait_for_asset(tag, progress)
-                result = await _download(asset, dest, progress)
-                ok = True
-                return result
+                return await _download(asset, dest, progress)
             except EncodeError as exc:
                 last = exc
-                if dest.exists() and not ok:
+                if dest.exists():
                     dest.unlink(missing_ok=True)
                 if attempt >= total:
                     break
@@ -275,11 +280,9 @@ async def encode(source: Path, subtitle: Path | None, out_name: str, tag: str,
                 await asyncio.sleep(15 * attempt)
         raise last or EncodeError("x265 encoding failed")
     finally:
-        # The source release is always temporary; the encoded one is kept when
-        # the download did not finish, so a retry can fetch it without encoding.
+        # The source release is always temporary. The encoded release stays until
+        # the caller has verified the file, so a failed check can retry cheaply.
         await asyncio.to_thread(_delete_release, src_tag)
-        if ok:
-            await asyncio.to_thread(_delete_release, tag)
 
 
 async def _say(progress, text: str) -> None:
