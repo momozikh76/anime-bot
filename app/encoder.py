@@ -98,6 +98,49 @@ def _release(repo: str, tag: str) -> dict | None:
     return r.json()
 
 
+def _releases_with_tag(repo: str, tag: str) -> list[dict]:
+    """Every release carrying this tag (GitHub can hold more than one).
+
+    A release-creation race once split an episode's pieces across two releases
+    with the same tag, so callers must look at all of them, not just the one
+    the tag endpoint happens to return.
+    """
+    found = []
+    try:
+        for page in range(1, 4):
+            r = requests.get(f"{API}/repos/{repo}/releases", headers=_headers(),
+                             params={"per_page": 100, "page": page}, timeout=45)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            if not data:
+                break
+            for rel in data:
+                if str(rel.get("tag_name") or "") == tag:
+                    found.append(rel)
+            if len(data) < 100:
+                break
+    except Exception:
+        pass
+    return found
+
+
+def _ensure_release(repo: str, tag: str) -> None:
+    """Make sure a release exists for this tag before the pieces are dispatched.
+
+    The chunk workflow uploads pieces by tag; if several runners race to create
+    the release, GitHub may keep two and the pieces split across them. Creating
+    it once here removes the race. Existing releases are left untouched so a
+    retry can still reuse pieces that were already encoded.
+    """
+    try:
+        if not _releases_with_tag(repo, tag):
+            requests.post(f"{API}/repos/{repo}/releases", headers=_headers(),
+                          json={"tag_name": tag, "name": tag}, timeout=45)
+    except Exception as exc:
+        log.warning("could not pre-create release %s: %s", tag, exc)
+
+
 def _asset(repo: str, tag: str) -> dict | None:
     rel = _release(repo, tag)
     if not rel:
@@ -137,8 +180,7 @@ def _run_state(tag: str, workflow: str = WORKFLOW) -> tuple[str, str]:
 def _delete_release(tag: str) -> None:
     repo = encode_repo()
     try:
-        rel = _release(repo, tag)
-        if rel:
+        for rel in _releases_with_tag(repo, tag):
             requests.delete(f"{API}/repos/{repo}/releases/{rel['id']}",
                             headers=_headers(), timeout=60)
     except Exception:
@@ -447,6 +489,14 @@ def chunk_plan(path, count: int, expected: float = 0.0) -> list[dict]:
 
 
 def _assets_by_name(repo: str, tag: str) -> dict:
+    """Every uploaded asset for this tag, merged across duplicate releases."""
+    merged: dict = {}
+    for rel in _releases_with_tag(repo, tag):
+        for a in rel.get("assets") or []:
+            if a.get("state") == "uploaded" and int(a.get("size") or 0) > 0:
+                merged[a.get("name")] = a
+    if merged:
+        return merged
     rel = _release(repo, tag)
     if not rel:
         return {}
@@ -455,9 +505,10 @@ def _assets_by_name(repo: str, tag: str) -> dict:
 
 
 async def _wait_for_parts(tag: str, names: list[str], progress=None,
-                          timeout: float = 10800.0) -> dict:
+                          timeout: float = 3600.0) -> dict:
     start = time.monotonic()
     last = -1
+    ok_at = None
     while time.monotonic() - start < timeout:
         have = await asyncio.to_thread(_assets_by_name, encode_repo(), tag)
         if all(n in have for n in names):
@@ -468,6 +519,15 @@ async def _wait_for_parts(tag: str, names: list[str], progress=None,
             raise EncodeError(message)
         if state == "missing" and elapsed > 300:
             raise EncodeError("the x265 chunk workflow did not start on GitHub")
+        if state == "ok":
+            # The run says it finished, so let the last upload settle, then stop
+            # waiting: the caller re-encodes on a single runner instead of hanging.
+            if ok_at is None:
+                ok_at = elapsed
+            elif elapsed - ok_at > 90:
+                done = sum(1 for n in names if n in have)
+                raise EncodeError(f"the chunk workflow finished with only "
+                                  f"{done} of {len(names)} pieces")
         done = sum(1 for n in names if n in have)
         if progress and done > last:
             last = done
@@ -476,7 +536,7 @@ async def _wait_for_parts(tag: str, names: list[str], progress=None,
             except Exception:
                 pass
         await asyncio.sleep(20)
-    raise EncodeError("x265 chunked encoding took too long (over 3 hours)")
+    raise EncodeError("x265 chunked encoding took too long (over an hour)")
 
 
 def _concat_mux(listfile, source, subtitle, out) -> None:
@@ -578,6 +638,7 @@ async def _encode_chunks(source, subtitle, out_name, tag, height, expected, prog
             try:
                 have = await asyncio.to_thread(_assets_by_name, repo, tag)
                 if not all(n in have for n in names):
+                    await asyncio.to_thread(_ensure_release, repo, tag)
                     await asyncio.to_thread(_dispatch, payload, EVENT_CHUNKS)
                     await _say(progress,
                                f"x265 queued on GitHub ({len(plan)} pieces)")

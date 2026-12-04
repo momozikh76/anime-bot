@@ -75,6 +75,7 @@ with _conn:
         ("attempts", "INTEGER DEFAULT 0"),
         ("kind", "TEXT DEFAULT 'video'"),
         ("uploaded", "INTEGER DEFAULT 0"),
+        ("codec", "TEXT DEFAULT 'x265'"),
     ):
         if _name not in _cols:
             _conn.execute(f"ALTER TABLE jobs ADD COLUMN {_name} {_decl}")
@@ -114,13 +115,13 @@ def set_pref(user_id: int, key: str, value: str):
 
 
 def create_job(user_id, anime, slug, episode, audio, quality, target,
-               chat_id=None, message_id=None, kind="video") -> int:
+               chat_id=None, message_id=None, kind="video", codec="x265") -> int:
     with _lock, _conn:
         cur = _conn.execute(
             "INSERT INTO jobs(user_id, anime, slug, episode, audio, quality, target,"
-            " chat_id, message_id, kind, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            " chat_id, message_id, kind, codec, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, anime, slug, episode, audio, quality, target,
-             chat_id, message_id, kind, _now()),
+             chat_id, message_id, kind, codec, _now()),
         )
         return int(cur.lastrowid)
 

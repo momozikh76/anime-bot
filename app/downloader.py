@@ -540,17 +540,20 @@ async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: 
 
 
 async def download(anime_title: str, slug: str, episode: int, audio: str, quality: str,
-                   job_id: int, progress=None) -> dict:
+                   job_id: int, progress=None, codec: str = "x265") -> dict:
     if quality not in QUALITIES:
         quality = "720"
     audio = "dub" if audio == "dub" else "sub"
+    codec = "x264" if str(codec).lower() == "x264" else "x265"
     outdir = Path(DOWNLOAD_DIR) / str(job_id)
     outdir.mkdir(parents=True, exist_ok=True)
     h = int(quality)
-    final = outdir / f"{episode_name(anime_title, episode, audio, quality)}.mp4"
-    # Every video is delivered as HEVC; the source file is only an intermediate.
-    use_x265 = bool(X265) and encoder.configured()
+    # x265 re-encodes to HEVC (smaller, slower); x264 delivers the source as-is.
+    use_x265 = codec == "x265" and bool(X265) and encoder.configured()
+    final = outdir / f"{episode_name(anime_title, episode, audio, quality,
+                                    codec='' if use_x265 else 'x264')}.mp4"
 
+    await asyncio.to_thread(ensure_space)
     async with semaphore():
         last = None
         skip = None
@@ -691,6 +694,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                     "size": final.stat().st_size,
                     "quality": QUALITIES[quality],
                     "audio": audio,
+                    "codec": "x265" if use_x265 else "x264",
                 }
             except encoder.EncodeError:
                 shutil.rmtree(outdir / "segments", ignore_errors=True)
@@ -733,6 +737,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         "size": final.stat().st_size,
                         "quality": QUALITIES[quality],
                         "audio": audio,
+                        "codec": "x265" if use_x265 else "x264",
                     }
             except encoder.EncodeError:
                 raise
@@ -997,15 +1002,18 @@ def vtt_to_srt(vtt: str) -> str:
 
 
 async def download_direct(url: str, title: str, job_id: int, quality: str = "720",
-                          progress=None) -> dict:
+                          progress=None, codec: str = "x265") -> dict:
+    codec = "x264" if str(codec).lower() == "x264" else "x265"
+    use_x265 = codec == "x265" and bool(X265) and encoder.configured()
     outdir = Path(DOWNLOAD_DIR) / str(job_id)
     outdir.mkdir(parents=True, exist_ok=True)
     h = 480 if str(quality).startswith("480") else 720
     fmt = f"bv*[height<={h}]+ba/b[height<={h}]/b"
-    final = outdir / f"{safe_name(title)} [{h}p].mp4"
+    final = outdir / f"{safe_name(title)} [{h}p{' x264' if not use_x265 else ''}].mp4"
     cmd = [sys.executable, "-m", "yt_dlp", "-f", fmt, "--merge-output-format", "mp4",
            "--concurrent-fragments", "8", "--retries", "10", "--fragment-retries", "20",
            "-o", str(final), "--user-agent", UA, url]
+    await asyncio.to_thread(ensure_space)
     await _report(progress, "downloading")
     await _run(cmd)
     if not final.exists():
@@ -1013,7 +1021,7 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
         if not matches:
             raise RuntimeError("no video produced")
         final = matches[0]
-    if X265 and encoder.configured():
+    if use_x265:
         try:
             final, _ = await _x265(
                 final, None, outdir, title, "direct", 0, "", f"{h}",
@@ -1022,7 +1030,8 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
         except encoder.EncodeError as exc:
             raise RuntimeError(f"x265 encoding failed: {exc}")
     return {"path": str(final), "subs": None, "size": final.stat().st_size,
-            "quality": f"{h}p", "audio": "unknown"}
+            "quality": f"{h}p", "audio": "unknown",
+            "codec": "x265" if use_x265 else "x264"}
 
 
 def split_for_telegram(path: str, max_mb: int = 48, max_parts: int = 40) -> list[str]:
@@ -1071,6 +1080,33 @@ def free_gb() -> float:
         return shutil.disk_usage(DOWNLOAD_DIR).free / 1073741824
     except Exception:
         return 0.0
+
+
+class DiskFullError(RuntimeError):
+    """The server's temporary disk is too full to hold another episode."""
+
+
+def ensure_space(need_mb: int = 500) -> None:
+    """Clear stale job folders when the disk is tight, and stop early if it is full.
+
+    Render's disk is small and shared by every job, so a crash that left a big
+    folder behind could otherwise make the next download die with a raw
+    'No space left on device'. Only folders untouched for an hour are removed,
+    so the job that is running right now is never deleted.
+    """
+    try:
+        need = int(need_mb) * 1048576
+        if shutil.disk_usage(DOWNLOAD_DIR).free >= need:
+            return
+        for hours in (2, 1):
+            sweep_old(hours)
+            if shutil.disk_usage(DOWNLOAD_DIR).free >= need:
+                return
+    except Exception:
+        return
+    raise DiskFullError(
+        "the server's temporary disk is full; wait for a running download to "
+        "finish or delete old files")
 
 
 def sweep_old(max_age_hours: int = 12) -> int:

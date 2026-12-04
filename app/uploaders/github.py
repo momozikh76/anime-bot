@@ -197,3 +197,41 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
             last = GithubError(f"asset upload failed: {last}")
         time.sleep(4 * attempt)
     raise last if isinstance(last, Exception) else GithubError(str(last))
+
+
+def prune(full: str = None, keep: int = None) -> int:
+    """Delete the oldest archive releases so the repo never grows without bound.
+
+    GitHub keeps every release asset forever, so an always-on archive would fill
+    up. Keeping only the newest ``keep`` releases bounds it; the /d/ link of a
+    pruned episode stops working, which is the documented retention behaviour.
+    """
+    from ..config import GITHUB_KEEP_RELEASES
+    keep = GITHUB_KEEP_RELEASES if keep is None else keep
+    if keep <= 0:
+        return 0
+    full = full or ensure_repo()
+    removed = 0
+    try:
+        rels: list[dict] = []
+        for page in range(1, 6):
+            r = requests.get(f"{API}/repos/{full}/releases", headers=_headers(),
+                             params={"per_page": 100, "page": page}, timeout=45)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            if not data:
+                break
+            rels.extend(data)
+            if len(data) < 100:
+                break
+        for rel in rels[keep:]:  # the API returns newest first
+            try:
+                requests.delete(f"{API}/repos/{full}/releases/{rel['id']}",
+                                headers=_headers(), timeout=60)
+                removed += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return removed

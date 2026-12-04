@@ -18,7 +18,7 @@ from telegram.request import HTTPXRequest
 from . import db, downloader, backup, encoder
 from .config import (
     BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES, X265,
-    DAILY_LIMIT_PER_USER, MAX_FILE_MB,
+    DAILY_LIMIT_PER_USER, MAX_FILE_MB, GITHUB_TOKEN,
 )
 from .sources import anikoto, anikoto_native, mkissa
 from .sources.anikoto import SourceError
@@ -55,8 +55,8 @@ AUDIO_LABEL_EN = {
 }
 AUDIO_SHORT = {"sub": "زیرنویس", "dub": "دوبله"}
 AUDIO_SHORT_EN = {"sub": "Sub", "dub": "Dub"}
-QUALITY_LABEL = {"480": "۴۸۰p · x265", "720": "۷۲۰p · x265", "srt": "زیرنویس"}
-QUALITY_LABEL_EN = {"480": "480p · x265", "720": "720p · x265", "srt": "Subtitle"}
+QUALITY_LABEL = {"480": "۴۸۰p", "720": "۷۲۰p", "srt": "زیرنویس"}
+QUALITY_LABEL_EN = {"480": "480p", "720": "720p", "srt": "Subtitle"}
 
 # Telegram refuses uploads above 50 MB from a bot, so stay a little below it.
 TG_SINGLE_LIMIT = 49 * 1024 * 1024
@@ -293,14 +293,42 @@ async def show_qualities(q, ud, lang):
     if X265:
         text += tr(
             lang,
-            "\n\n🧬 همه‌ی ویدیوها با کدک <b>x265 (HEVC)</b> ساخته می‌شوند: "
-            "معمولاً ۲۰ تا ۵۰ درصد کم‌حجم‌تر با همان کیفیت دیداری (هرچه منبع "
-            "بیت‌ریت بالاتری داشته باشد، کاهش بیشتر است).\n"
-            "⏳ ساخت هر قسمت ۲۰ تا ۶۰ دقیقه طول می‌کشد؛ ربات پیشرفت را نشان می‌دهد.",
-            "\n\n🧬 Every video is encoded to <b>x265 (HEVC)</b>: typically 20–50% "
-            "smaller with the same visual quality (the higher the source bitrate, "
-            "the bigger the saving).\n"
-            "⏳ Each episode takes 20–60 minutes to encode; the bot shows progress.")
+            "\n\n🧬 در مرحله‌ی بعد بین <b>x265 (کم‌حجم‌تر، ولی انکود می‌گیرد)</b> و "
+            "<b>x264 (سریع، بدون انکود)</b> انتخاب می‌کنی.",
+            "\n\n🧬 Next you choose <b>x265 (smaller, but needs encoding)</b> or "
+            "<b>x264 (fast, no encoding)</b>.")
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
+
+
+async def show_codec(q, ud, lang):
+    rows = []
+    if X265:
+        rows.append([InlineKeyboardButton(
+            tr(lang, "🧬 x265 — کم‌حجم‌تر (کمی طول می‌کشد)",
+               "🧬 x265 — smaller (takes a little time)"),
+            callback_data="c:x265")])
+        rows.append([InlineKeyboardButton(
+            tr(lang, "⚡ x264 — سریع، بدون انکود",
+               "⚡ x264 — fast, no encoding"),
+            callback_data="c:x264")])
+    else:
+        rows.append([InlineKeyboardButton(
+            tr(lang, "⚡ x264 — بدون انکود", "⚡ x264 — no encoding"),
+            callback_data="c:x264")])
+    rows.append(back_row(lang, "back:quality", "🔙 کیفیت", "🔙 Quality"))
+    rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
+                                      callback_data="menu")])
+    text = tr(lang,
+              f"قسمت {ud.get('episode')} — کدک ویدیو را انتخاب کن:"
+              "\n\n🧬 <b>x265</b>: معمولاً ۲۰ تا ۵۰ درصد کم‌حجم‌تر با همان کیفیت "
+              "دیداری؛ ساختش روی گیت‌هاب چند دقیقه طول می‌کشد."
+              "\n⚡ <b>x264</b>: همان فایل منبع بدون بازسازی؛ چند لحظه‌ای آماده می‌شود "
+              "ولی حجم بیشتر است.",
+              f"Episode {ud.get('episode')} — choose the video codec:"
+              "\n\n🧬 <b>x265</b>: typically 20–50% smaller at the same visual "
+              "quality; encoding it on GitHub takes a few minutes."
+              "\n⚡ <b>x264</b>: the source file delivered as-is; ready almost "
+              "instantly but larger.")
     await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb(rows))
 
 
@@ -308,7 +336,7 @@ async def show_targets(q, ud, lang):
     rows = [[InlineKeyboardButton(f"📤 {tlabel(lang, k)} — {thint(lang, k)}",
                                   callback_data=f"to:{k}")]
             for k in TARGET_LABEL]
-    rows.append(back_row(lang, "back:quality", "🔙 کیفیت", "🔙 Quality"))
+    rows.append(back_row(lang, "back:codec", "🔙 کدک", "🔙 Codec"))
     rows.append([InlineKeyboardButton(tr(lang, "🏠 منو", "🏠 Menu"),
                                       callback_data="menu")])
     await q.edit_message_text(tr(lang, "کجا برایت بفرستم؟", "Where should I send it?"),
@@ -325,10 +353,10 @@ def welcome_text(lang: str) -> str:
             "episodes arrive as complete lossless parts)\n"
             "☁️ <b>Google Drive</b> — one single-file download link\n"
             "🐙 <b>GitHub</b> — a permanent archive\n\n"
-            "The video is encoded once to <b>x265 (HEVC)</b> so the file is much "
-            "smaller, and the full English dialogue subtitle is embedded as a soft "
-            "track you can switch on and off. Encoding one episode takes 20–60 "
-            "minutes; the bot shows the progress."
+            "You choose the codec for each episode: <b>x265 (HEVC)</b> is much "
+            "smaller but is encoded on GitHub (a few minutes), while <b>x264</b> is "
+            "the source delivered almost instantly. The full English dialogue "
+            "subtitle is embedded as a soft track you can switch on and off."
         )
     return (
         "🎌 <b>ربات دانلود انیمه</b>\n\n"
@@ -338,9 +366,10 @@ def welcome_text(lang: str) -> str:
         "بخش‌های کامل و بدون افت کیفیت)\n"
         "☁️ <b>گوگل درایو</b> — یک لینک تک‌فایل\n"
         "🐙 <b>گیت‌هاب</b> — آرشیو همیشگی\n\n"
-        "ویدیو یک‌بار به <b>x265 (HEVC)</b> تبدیل می‌شود تا حجم خیلی کمتر شود و "
-        "زیرنویس کامل دیالوگ انگلیسی به‌صورت softsub داخل فایل قرار می‌گیرد. ساخت "
-        "هر قسمت ۲۰ تا ۶۰ دقیقه طول می‌کشد و ربات پیشرفت را نشان می‌دهد."
+        "کدک را خودت انتخاب می‌کنی: <b>x265 (HEVC)</b> حجم را خیلی کم می‌کند ولی روی "
+        "گیت‌هاب انکود می‌شود (چند دقیقه)، و <b>x264</b> همان فایل منبع است که تقریباً "
+        "فوری آماده می‌شود. زیرنویس کامل دیالوگ انگلیسی هم به‌صورت softsub داخل فایل "
+        "قرار می‌گیرد."
     )
 
 
@@ -362,7 +391,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "3️⃣ Choose sub or dub\n"
             "4️⃣ Pick an episode\n"
             "5️⃣ Choose “Video + subtitles” or “Subtitles only”\n"
-            "6️⃣ Pick 480p or 720p (delivered as x265/HEVC)\n"
+            "6️⃣ Pick 480p or 720p, then x265 (smaller, encoded) or x264 (fast)\n"
             "7️⃣ Pick a target and press Start\n\n"
             "<b>About Telegram</b>\n"
             "Telegram does not let bots upload more than 50 MB. Files up to 50 MB "
@@ -386,7 +415,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "3️⃣ زیرنویس یا دوبله را بزن\n"
             "4️⃣ قسمت را انتخاب کن\n"
             "5️⃣ «ویدیو + زیرنویس» یا «فقط زیرنویس» را انتخاب کن\n"
-            "6️⃣ کیفیت ۴۸۰p یا ۷۲۰p را بزن (تحویل با کدک x265)\n"
+            "6️⃣ کیفیت ۴۸۰p یا ۷۲۰p را بزن، بعد x265 (کم‌حجم، با انکود) یا x264 (سریع)\n"
             "7️⃣ مقصد را انتخاب کن و «شروع» را بزن\n\n"
             "<b>نکته‌ی مهم درباره‌ی تلگرام</b>\n"
             "تلگرام به ربات‌ها اجازه نمی‌دهد فایل بیشتر از ۵۰ مگابایت آپلود کنند. "
@@ -845,6 +874,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_qualities(q, ud, lang)
         return
 
+    if data == "back:codec":
+        await show_codec(q, ud, lang)
+        return
+
     if data == "back:target":
         if ud.get("kind") == "srt":
             await ask_kind(q, ud)
@@ -895,6 +928,17 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("q:"):
         ud["kind"] = "video"
         ud["quality"] = data.split(":")[1]
+        await show_codec(q, ud, lang)
+        return
+
+    if data.startswith("c:"):
+        ud["codec"] = "x264" if data.split(":")[1] == "x264" else "x265"
+        if ud.get("mode") == "direct" and ud.get("direct_url"):
+            ud["target"] = (db.get_user(update.effective_user.id)
+                            or {}).get("target", "telegram")
+            await q.edit_message_text(tr(lang, "⏳ شروع می‌کنم...", "⏳ Starting..."))
+            await start_job(update, context)
+            return
         await show_targets(q, ud, lang)
         return
 
@@ -1012,18 +1056,28 @@ async def confirm(q, ud):
         lines.append(tr(lang, "📝 فقط زیرنویس انگلیسی (.srt) → تلگرام",
                         "📝 English subtitles only (.srt) → Telegram"))
     else:
+        codec = ud.get("codec", "x265")
         lines.append(tr(lang, f"🎚 کیفیت: {qlabel(lang, ud.get('quality'))}",
                         f"🎚 Quality: {qlabel(lang, ud.get('quality'))}"))
+        lines.append(tr(lang, f"🧬 کدک: {codec}", f"🧬 Codec: {codec}"))
         lines.append(tr(lang, f"📤 مقصد: {tlabel(lang, ud.get('target'))}",
                         f"📤 Target: {tlabel(lang, ud.get('target'))}"))
         lines.append("")
-        lines.append(tr(lang,
-                        "ویدیو روی GitHub Actions یک‌بار به x265 تبدیل و زیرنویس کامل "
-                        "دیالوگ انگلیسی به‌صورت softsub داخلش قرار می‌گیرد؛ صدا دست "
-                        "نمی‌خورد.",
-                        "The video is encoded once to x265 on GitHub Actions and the "
-                        "full English dialogue subtitle is embedded as a soft track; "
-                        "the audio is untouched."))
+        if codec == "x265":
+            lines.append(tr(lang,
+                            "ویدیو روی GitHub Actions یک‌بار به x265 تبدیل و زیرنویس کامل "
+                            "دیالوگ انگلیسی به‌صورت softsub داخلش قرار می‌گیرد؛ صدا دست "
+                            "نمی‌خورد.",
+                            "The video is encoded once to x265 on GitHub Actions and the "
+                            "full English dialogue subtitle is embedded as a soft track; "
+                            "the audio is untouched."))
+        else:
+            lines.append(tr(lang,
+                            "ویدیو بدون بازسازی (همان کیفیت منبع) و با زیرنویس کامل "
+                            "دیالوگ انگلیسی به‌صورت softsub تحویل می‌شود؛ سریع آماده می‌شود.",
+                            "The video is delivered without re-encoding (the source "
+                            "quality) with the full English dialogue subtitle as a soft "
+                            "track; it is ready quickly."))
     await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
                               reply_markup=kb([
                                   [InlineKeyboardButton(
@@ -1113,9 +1167,7 @@ async def on_direct_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud["lang"] = lang
     ud["quality"] = q.data.split(":")[1]
     if ud.get("mode") == "direct" and ud.get("direct_url"):
-        ud["target"] = (db.get_user(update.effective_user.id) or {}).get("target", "telegram")
-        await q.edit_message_text(tr(lang, "⏳ شروع می‌کنم...", "⏳ Starting..."))
-        await start_job(update, context)
+        await show_codec(q, ud, lang)
         return
     rows = [[InlineKeyboardButton(f"📤 {tlabel(lang, k)} — {thint(lang, k)}",
                                   callback_data=f"to:{k}")]
@@ -1137,11 +1189,13 @@ async def start_job(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if kind == "srt":
         ud["target"] = "telegram"
         ud["quality"] = "srt"
+    ud.setdefault("codec", "x265")
     job_id = db.create_job(
         update.effective_user.id, meta.get("title", video), meta.get("slug", "direct"),
         int(ud.get("episode") or 1), ud.get("audio", "sub"),
         ud.get("quality", "720"), ud.get("target", "telegram"),
         chat_id=q.message.chat_id, message_id=q.message.message_id, kind=kind,
+        codec=ud.get("codec", "x265"),
     )
     view = Progress(context.application.bot, q.message.chat_id, q.message.message_id,
                     meta, ud)
@@ -1158,6 +1212,7 @@ def ud_from_job(job: dict) -> dict:
         "quality": job.get("quality") or "720",
         "target": job.get("target") or "telegram",
         "kind": job.get("kind") or "video",
+        "codec": job.get("codec") or "x265",
         "lang": lang_of(job.get("user_id") or 0),
     }
 
@@ -1505,7 +1560,8 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         kind = ud.get("kind", "video")
         res = None
         keep = job.get("file_path")
-        if (keep and X265 and kind == "video"
+        want_hevc = ud.get("codec", "x265") == "x265" and X265 and kind == "video"
+        if (keep and want_hevc
                 and (downloader.describe(keep).get("vcodec") or "").lower() != "hevc"):
             # A file cached by an older version is H.264: never deliver it as x265.
             keep = None
@@ -1536,14 +1592,16 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                 await edit(tr(lang, "⬇️ دانلود لینک مستقیم...",
                               "⬇️ Downloading the direct link..."))
                 res = await downloader.download_direct(ud["direct_url"], meta["title"], job_id,
-                                                       ud.get("quality", "720"), progress=edit)
+                                                       ud.get("quality", "720"), progress=edit,
+                                                       codec=ud.get("codec", "x265"))
             else:
                 if not meta.get("slug") or meta.get("slug") == "direct":
                     raise RuntimeError("job data incomplete")
                 await edit(tr(lang, "🔎 پیدا کردن سرور...", "🔎 Finding a server..."))
                 res = await downloader.download(meta["title"], meta["slug"],
                                                 int(ud.get("episode") or 1), ud.get("audio", "sub"),
-                                                ud.get("quality", "720"), job_id, progress=edit)
+                                                ud.get("quality", "720"), job_id, progress=edit,
+                                                codec=ud.get("codec", "x265"))
 
             db.update_job(job_id, status="downloaded", file_path=res["path"],
                           size_bytes=res["size"])
@@ -1568,14 +1626,34 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         target = ud.get("target", "telegram")
         parts = None
         link = None
+        drive_note = ""
 
         if kind == "srt":
             await _send_file(bot, "document", chat_id, res["path"],
                              tr(lang, "زیرنویس انگلیسی", "English subtitle")
                              + f" — {Path(res['path']).stem}")
         elif target == "drive":
-            info = await _upload_drive(res, edit)
-            link = info.get("link")
+            try:
+                info = await _upload_drive(res, edit)
+                link = info.get("link")
+            except gdrive.DriveQuotaError:
+                # Google Drive's free 15 GB is full. Rather than fail the episode,
+                # deliver it to the GitHub archive and say so plainly.
+                if not GITHUB_TOKEN:
+                    raise
+                await edit(tr(lang,
+                              "☁️ گوگل درایو پر است؛ همین قسمت را در گیت‌هاب آرشیو می‌کنم...",
+                              "☁️ Google Drive is full; archiving this episode on GitHub instead..."))
+                info = await _upload_github(res, meta, ud, edit)
+                link = info.get("link")
+                target = "github"
+                drive_note = tr(
+                    lang,
+                    "ℹ️ فضای رایگان گوگل درایو (۱۵ گیگابایت) پر بود، بنابراین این قسمت "
+                    "به‌جای درایو در گیت‌هاب آرشیو شد. برای آزاد کردن درایو، فایل‌های "
+                    "قدیمی را پاک کن.",
+                    "ℹ️ Your free Google Drive (15 GB) was full, so this episode was "
+                    "archived on GitHub instead. Delete old Drive files to free space.")
         elif target == "github":
             info = await _upload_github(res, meta, ud, edit)
             link = info.get("link")
@@ -1588,6 +1666,8 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         db.update_job(job_id, uploaded=1, result_link=link)
 
         notes = []
+        if drive_note:
+            notes.append(drive_note)
         if parts and parts > 1:
             notes.append(tr(
                 lang,
@@ -1657,6 +1737,23 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                       "This episode only has a signs/songs subtitle, not the full "
                       "dialogue, so nothing incomplete was delivered. The sub version "
                       "of the same episode usually has the full dialogue.")
+        elif (isinstance(exc, downloader.DiskFullError)
+              or "no space left" in msg.lower()):
+            hint = tr(lang,
+                      "فضای موقت سرور پر شد (فایل‌های قدیمی خودکار پاک می‌شوند). یک "
+                      "دقیقه صبر کن و دوباره بزن؛ اگر باز هم تکرار شد، کیفیت ۴۸۰p را "
+                      "انتخاب کن.",
+                      "The server's temporary disk filled up (old files are cleaned "
+                      "automatically). Wait a minute and try again; if it repeats, "
+                      "choose 480p.")
+        elif any(w in msg.lower() for w in ("quota", "storage", "insufficient")):
+            hint = tr(lang,
+                      "مقصد انتخابی (معمولاً گوگل درایو) جا ندارد. مقصد دیگری مثل "
+                      "تلگرام یا گیت‌هاب را انتخاب کن، یا فایل‌های قدیمی را از آن مقصد "
+                      "پاک کن.",
+                      "The chosen destination (usually Google Drive) is out of space. "
+                      "Pick another target such as Telegram or GitHub, or delete old "
+                      "files from that destination.")
         await view.finish(
             tr(lang,
                f"❌ <b>این قسمت آماده نشد</b>\n\n"
@@ -1820,6 +1917,10 @@ async def _housekeeping():
                     gone = await asyncio.to_thread(encoder.sweep, 6)
                     if gone:
                         log.info("swept %d temporary x265 release(s)", gone)
+                if GITHUB_TOKEN:
+                    pruned = await asyncio.to_thread(gh.prune)
+                    if pruned:
+                        log.info("pruned %d old archive release(s)", pruned)
         except Exception:
             pass
         ticks += 1

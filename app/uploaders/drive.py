@@ -13,6 +13,14 @@ class DriveError(Exception):
     pass
 
 
+class DriveQuotaError(DriveError):
+    """Google Drive's 15 GB free storage is full; retrying cannot help."""
+
+
+QUOTA_MARKERS = ("storagequotaexceeded", "storage quota", "quota has been exceeded",
+                 "insufficient storage", "quota exceeded")
+
+
 def _credentials():
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
@@ -107,6 +115,8 @@ def upload(path: str, name: str = None, folder_id: str = None, progress=None) ->
                     "size": int(res.get("size") or size)}
         except Exception as exc:
             last = exc
+            if any(m in str(exc).lower() for m in QUOTA_MARKERS):
+                raise DriveQuotaError("google drive is full (15 GB quota exceeded)")
             # Restart the resumable upload from where it stopped when possible.
             if attempt < 3:
                 media = MediaFileUpload(path, mimetype=media.mimetype(),

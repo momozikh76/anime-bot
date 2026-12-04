@@ -36,6 +36,9 @@ GDRIVE_FOLDER_ID = os.getenv("GDRIVE_FOLDER_ID", "").strip()
 GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN", "").strip()
                 or os.getenv("GITHUB_PAT", "").strip())
 GITHUB_REPO = os.getenv("GITHUB_REPO", "anime--sotarge").strip()
+# How many newest archive releases to keep in GITHUB_REPO. Older ones are pruned
+# hourly so an always-on archive cannot grow without bound. 0 disables pruning.
+GITHUB_KEEP_RELEASES = int(os.getenv("GITHUB_KEEP_RELEASES", "80") or 0)
 
 # Limits
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
@@ -58,4 +61,7 @@ X265_PRESET = os.getenv("X265_PRESET", "fast").strip() or "fast"
 # Encode a long episode as several keyframe-aligned pieces on parallel GitHub
 # runners, then join them. 1 keeps the proven single-runner path; the split is
 # only used when the episode is long enough and every cut lands on a keyframe.
-X265_CHUNKS = max(1, int(os.getenv("X265_CHUNKS", "1") or 1))
+# The GitHub-Actions standby runner is as fast as the Render host here, so it
+# defaults to 4 unless the operator overrides it.
+_chunks_default = "4" if os.getenv("GITHUB_ACTIONS", "").lower() == "true" else "1"
+X265_CHUNKS = max(1, int(os.getenv("X265_CHUNKS", _chunks_default) or _chunks_default))

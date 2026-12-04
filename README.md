@@ -11,14 +11,16 @@ pinned: false
 # Anime Downloader Bot
 
 Telegram bot that searches anime, resolves Sub/Dub episode lists, pulls the HLS stream
-without re-encoding, then re-encodes the video to x265 (HEVC) on GitHub Actions,
-muxes the full English dialogue subtitle as a soft track, and delivers the file to
-Telegram, Google Drive or GitHub Releases.
+without re-encoding, then — when you choose **x265** — re-encodes the video to HEVC on
+GitHub Actions, muxes the full English dialogue subtitle as a soft track, and delivers
+the file to Telegram, Google Drive or GitHub Releases. Choosing **x264** delivers the
+verified source as-is (no encode) with the same soft subtitle, so it is ready almost
+instantly.
 
-The H.264 source is only an intermediate: it is verified (duration, audio) before a
-temporary release upload, the encode workflow checks the result (hevc, duration,
-audio, subtitle) before the bot downloads it, and the release is cleaned up after.
-Set `X265=0` to skip the encode and deliver the source codec.
+The H.264 source is only an intermediate for x265: it is verified (duration, audio)
+before a temporary release upload, the encode workflow checks the result (hevc,
+duration, audio, subtitle) before the bot downloads it, and the release is cleaned up
+after. Set `X265=0` to hide the x265 choice and always deliver the source codec.
 
 The free Render box talks to GitHub over a single slow stream, so episodes larger
 than 48 MB are cut into byte ranges and uploaded (and later downloaded) several at
@@ -32,7 +34,31 @@ with the original audio and the chosen subtitle. Only episodes of 8 minutes or m
 are split (`X265_CHUNKS`, default 4); the pieces are cut at exact timestamps so the
 join has no gap or overlap, and if the parallel run fails or the joined file is
 short, the bot automatically re-encodes the whole episode on a single runner. Short
-episodes and any failure keep the proven one-runner path.
+episodes and any failure keep the proven one-runner path. The temporary release is
+created once before the pieces are dispatched so the runners cannot race to create it,
+and if the GitHub run finishes while a piece is still missing the bot falls back to the
+single-runner encode instead of hanging.
+
+## Storage limits and failover
+
+- **Telegram** has no storage limit; only the 50 MB per-file bot cap, worked around
+  with complete, lossless parts.
+- **Google Drive** is the 15 GB free quota. If it is full the bot does not fail the
+  episode: it archives that file on GitHub instead and says so in the result card.
+- **GitHub** keeps only the newest `GITHUB_KEEP_RELEASES` releases (default 80) and
+  prunes the rest hourly, so the archive never grows without bound. Temporary encode
+  releases are deleted too.
+- **Render's temporary disk** is guarded: stale job folders are swept before a
+  download when space is tight, and a clear message is shown instead of a raw
+  "No space left on device".
+
+The standby host is GitHub itself: `fallback-runner.yml` starts the same bot on
+GitHub's free runners whenever the main Render host stops answering `/healthz`, and
+hands back automatically once it returns. `keepalive.yml` keeps Render awake and
+redeploys it if it dies. `scripts/failover_check.py` verifies that the standby is
+ready (secrets, variables, workflows, health). For a real second host, create the same
+Render service again from this repo with the same variables; jobs continue from the
+database and Telegram's update queue.
 
 ## Environment secrets
 
@@ -52,6 +78,7 @@ episodes and any failure keep the proven one-runner path.
 | `X265_CRF_720` / `X265_CRF_480` | no | default 26 / 27 |
 | `X265_PRESET` | no | default `fast` |
 | `X265_CHUNKS` | no | `4` (default) parallel runners for episodes ≥ 8 min; `1` = one runner |
+| `GITHUB_KEEP_RELEASES` | no | newest archive releases to keep, default 80; 0 = never prune |
 | `ENCODE_REPO` | no | repo holding `encode.yml`; default `<owner>/anime-bot` |
 
 ## Run locally
