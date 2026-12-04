@@ -390,6 +390,9 @@ def _upload_parts(paths: list[Path], tag: str, repo: str, label: str,
                                  make_cb(index), f"{label}.part{index}")["link"]
 
     from concurrent.futures import ThreadPoolExecutor
+    # Create the release once: four simultaneous creates would race and one of
+    # them would fail with a tag validation error.
+    gh._release(repo, tag)
     with ThreadPoolExecutor(max_workers=len(paths)) as pool:
         list(pool.map(one, range(len(paths))))
     missing = [i for i, link in enumerate(links) if not link]
@@ -402,7 +405,7 @@ def bench_transfer(mb: int = 8, parts: int = 4) -> dict:
     """Measure upload and download throughput to GitHub, single vs parallel."""
     import tempfile
     from concurrent.futures import ThreadPoolExecutor
-    mb = max(1, min(mb, 64))
+    mb = max(1, min(mb, 16))
     blob = os.urandom(1024 * 1024)
     work = Path(tempfile.mkdtemp(prefix="bench-"))
     data = work / "blob.bin"
