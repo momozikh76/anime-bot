@@ -1002,10 +1002,12 @@ async def confirm(q, ud):
                         f"📤 Target: {tlabel(lang, ud.get('target'))}"))
         lines.append("")
         lines.append(tr(lang,
-                        "فایل بدون تغییر کیفیت آماده می‌شود و زیرنویس انگلیسی "
-                        "به‌صورت softsub داخل خودش قرار می‌گیرد.",
-                        "The file is delivered without re-encoding and the English "
-                        "subtitle is embedded as a soft track."))
+                        "ویدیو روی GitHub Actions یک‌بار به x265 تبدیل و زیرنویس کامل "
+                        "دیالوگ انگلیسی به‌صورت softsub داخلش قرار می‌گیرد؛ صدا دست "
+                        "نمی‌خورد.",
+                        "The video is encoded once to x265 on GitHub Actions and the "
+                        "full English dialogue subtitle is embedded as a soft track; "
+                        "the audio is untouched."))
     await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
                               reply_markup=kb([
                                   [InlineKeyboardButton(

@@ -33,11 +33,18 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
-      - name: Install ffmpeg with libx265
+      - name: Ensure ffmpeg with libx265
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          # The runner image usually already has ffmpeg with libx265; asking apt
+          # every time can sit on a slow mirror for ten minutes.
+          if command -v ffmpeg >/dev/null 2>&1 \
+            && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "libx265"; then
+            echo "using the ffmpeg that ships with the runner"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
           ffmpeg -hide_banner -version | head -1
           ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "libx265" \
             || { echo "this ffmpeg has no libx265"; exit 1; }
