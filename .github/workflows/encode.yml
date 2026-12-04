@@ -33,10 +33,17 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
-      - name: Check tools and disk
+      - name: Install ffmpeg with libx265
         run: |
-          ffmpeg -version | head -1
-          df -h . | tail -1
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -hide_banner -version | head -1
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q "libx265" \
+            || { echo "this ffmpeg has no libx265"; exit 1; }
+
+      - name: Check disk
+        run: df -h . | tail -1
 
       - name: Download the verified source
         run: |
