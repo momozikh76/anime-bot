@@ -1718,30 +1718,42 @@ async def _deliver(bot, chat_id: int, res: dict, meta: dict, ud: dict, edit, lan
 
     last = None
     for choice in order:
+        # When a target is not the one the user picked, explain the switch once.
+        switch = ""
+        if choice != target:
+            if choice == "telegram":
+                switch = tr(
+                    lang,
+                    f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، بنابراین فایل "
+                    "مستقیم در تلگرام فرستاده شد.",
+                    f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
+                    "respond, so the file was sent here in Telegram instead.")
+            elif choice == "github":
+                switch = tr(
+                    lang,
+                    f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، بنابراین این "
+                    "قسمت در گیت‌هاب آرشیو شد.",
+                    f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
+                    "respond, so this episode was archived on GitHub instead.")
+            else:
+                switch = tr(
+                    lang,
+                    f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، بنابراین این "
+                    "قسمت در گوگل درایو ذخیره شد.",
+                    f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
+                    "respond, so this episode was saved to Google Drive instead.")
         for attempt in (1, 2):
             try:
                 if choice == "drive":
                     link, extra = await try_drive()
-                    note = extra or note
+                    note = "\n\n".join(x for x in (switch, extra, note) if x)
                     return "drive", link, None, note
                 if choice == "github":
                     link = await try_github()
-                    if choice != target:
-                        note = tr(
-                            lang,
-                            f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، "
-                            "بنابراین این قسمت در گیت‌هاب آرشیو شد.",
-                            f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
-                            "respond, so this episode was archived on GitHub instead.")
+                    note = "\n\n".join(x for x in (switch, note) if x)
                     return "github", link, None, note
                 parts = await try_telegram()
-                if choice != target:
-                    note = tr(
-                        lang,
-                        f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، "
-                        "بنابراین فایل مستقیم در تلگرام فرستاده شد.",
-                        f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
-                        "respond, so the file was sent here in Telegram instead.")
+                note = "\n\n".join(x for x in (switch, note) if x)
                 return "telegram", None, parts, note
             except gdrive.DriveQuotaError:
                 # Drive is full with nothing left to prune: go straight on.
