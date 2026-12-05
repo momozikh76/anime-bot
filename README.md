@@ -25,7 +25,10 @@ after. Set `X265=0` to hide the x265 choice and always deliver the source codec.
 English subtitles arrive from the sources as WebVTT or ASS and are usually *typeset*:
 next to the dialogue they carry a karaoke block where every single letter is its own
 cue and vector-drawing coordinates. Both formats are parsed and that noise is stripped,
-so the soft track contains full dialogue only. Sub (Japanese) and dub episodes are
+so the soft track contains full dialogue only. The track is flagged
+`default+forced`, so players that ignore a plain default track (VLC, many TV and
+mobile apps) still start the episode with the English subtitle already on.
+Sub (Japanese) and dub episodes are
 treated identically. If an upload to the chosen target fails, the finished file is
 retried and delivered another way (Drive → GitHub → Telegram) within seconds instead of
 re-running the download; GitHub orders return GitHub's own download link.

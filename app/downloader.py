@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -847,7 +848,7 @@ def mux_subtitle(video: Path, sub: Path) -> bool:
            "-c", "copy", "-c:s", "mov_text",
            "-metadata:s:s:0", "language=eng",
            "-metadata:s:s:0", "title=English",
-           "-disposition:s:0", "default",
+           "-disposition:s:0", "default+forced",
            "-movflags", "+faststart", str(tmp)]
     try:
         _run_sync(cmd, timeout=1800)
@@ -866,6 +867,66 @@ def mux_subtitle(video: Path, sub: Path) -> bool:
         tmp.rename(video)
     except Exception as exc:
         log.warning("subtitle mux rename failed: %s", exc)
+        _rm(tmp)
+        return False
+    return True
+
+
+def _subtitle_disposition(path: str) -> dict:
+    """Return the first subtitle track's disposition flags."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "s:0",
+             "-show_entries", "stream_disposition=default,forced",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60).stdout
+        streams = (json.loads(out or "{}").get("streams") or [])
+        if not streams:
+            return {}
+        return streams[0].get("disposition") or {}
+    except Exception:
+        return {}
+
+
+def ensure_subtitle_default(path: Path) -> bool:
+    """Make the embedded English track switch itself on in the player.
+
+    ``default`` alone is ignored by several players (VLC, some TV/mobile apps):
+    they still open with subtitles off and ask the viewer to pick the track.
+    A track flagged ``forced`` is shown without touching the subtitle menu, so
+    the softsub is on from the first second. Only stream flags are rewritten;
+    video and audio are copied, so the picture and sound are untouched.
+    """
+    if not has_subtitle_stream(str(path)):
+        return False
+    flags = _subtitle_disposition(str(path))
+    if flags.get("default") and flags.get("forced"):
+        return True
+    tmp = path.with_name(path.stem + ".flags.mp4")
+    _rm(tmp)
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-i", str(path), "-map", "0", "-c", "copy",
+           "-metadata:s:s:0", "language=eng",
+           "-metadata:s:s:0", "title=English",
+           "-disposition:s:0", "default+forced",
+           "-movflags", "+faststart", str(tmp)]
+    try:
+        _run_sync(cmd, timeout=1800)
+    except Canceled:
+        _rm(tmp)
+        raise
+    except Exception as exc:
+        log.warning("subtitle flag pass failed: %s", exc)
+        _rm(tmp)
+        return False
+    if not tmp.exists() or tmp.stat().st_size < path.stat().st_size * 0.8:
+        _rm(tmp)
+        return False
+    try:
+        path.unlink()
+        tmp.rename(path)
+    except Exception as exc:
+        log.warning("subtitle flag rename failed: %s", exc)
         _rm(tmp)
         return False
     return True
@@ -894,28 +955,35 @@ def _run_sync(cmd, timeout: int = 60 * 60 * 3, check: bool = True) -> None:
 
     The ffmpeg calls that do not stream output (mux, split) run in a worker
     thread; without this a cancel would only take effect after the whole mux.
+
+    stderr is written to a temp file, never an undrained pipe: ffmpeg prints a
+    progress line twice a second, and on a long split that fills the 64 KB pipe
+    buffer and blocks the encoder forever (the process waits on write, we wait
+    on the process).
     """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + timeout
+    err = tempfile.TemporaryFile()
+    proc = None
     try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
+        deadline = time.monotonic() + timeout
         while proc.poll() is None:
             if is_canceled():
-                proc.kill()
                 raise Canceled("cancelled by user")
             if time.monotonic() > deadline:
-                proc.kill()
                 raise RuntimeError("ffmpeg timed out")
             time.sleep(0.5)
+        if check and proc.returncode != 0:
+            err.seek(0)
+            tail = err.read().decode("utf-8", "ignore").strip().splitlines()[-4:]
+            raise RuntimeError(f"ffmpeg failed: {' | '.join(tail)[-300:]}")
     finally:
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             proc.kill()
-        try:
-            out, err = proc.communicate(timeout=30)
-        except Exception:
-            out, err = b"", b""
-    if check and proc.returncode != 0:
-        tail = (err or b"").decode("utf-8", "ignore").strip().splitlines()[-4:]
-        raise RuntimeError(f"ffmpeg failed: {' | '.join(tail)[-300:]}")
+            try:
+                proc.wait(timeout=30)
+            except Exception:
+                pass
+        err.close()
 
 
 async def _download_mp4(url: str, referer: str, final: Path, expected: float = 0.0,
@@ -983,9 +1051,16 @@ async def _x265(source: Path, subtitle: Path | None, outdir: Path, anime_title: 
         if not _complete(encoded, expected, True):
             _rm(encoded)
             raise encoder.EncodeError("encoded file is incomplete or muted")
-        if subtitle and subtitle.exists() and not has_subtitle_stream(str(encoded)):
-            _rm(encoded)
-            raise encoder.EncodeError("encoded file lost the subtitle")
+        if subtitle and subtitle.exists():
+            if not has_subtitle_stream(str(encoded)):
+                _rm(encoded)
+                raise encoder.EncodeError("encoded file lost the subtitle")
+            # The GitHub runner muxes the track as "default" only, which several
+            # players ignore. Re-flag it here so the English softsub is on from
+            # the first frame without opening the subtitle menu. Copy-only, so
+            # the picture and sound are not touched.
+            if not await asyncio.to_thread(ensure_subtitle_default, encoded):
+                log.warning("could not flag the subtitle as default/forced")
         if encoded != target:
             _rm(target)
             try:
@@ -1303,6 +1378,9 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                                               expected, progress, release_slot=True)
                 elif sub_path:
                     soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
+                    if not soft:
+                        raise SubtitleError(
+                            "the English subtitle could not be embedded in the video")
                 await _report(progress, "downloaded")
                 return {
                     "path": str(final),
@@ -1337,6 +1415,12 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                 wait_next = False
                 continue
             except encoder.EncodeError:
+                shutil.rmtree(outdir / "segments", ignore_errors=True)
+                raise
+            except SubtitleError:
+                # The episode downloaded fine; only the subtitle could not be
+                # embedded. Re-downloading cannot fix that, and sending a file
+                # without its English dialogue would be a silent failure.
                 shutil.rmtree(outdir / "segments", ignore_errors=True)
                 raise
             except Exception as exc:
@@ -1393,6 +1477,9 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                             progress, release_slot=True)
                     elif sub_path:
                         soft = await asyncio.to_thread(mux_subtitle, final, sub_path)
+                        if not soft:
+                            raise SubtitleError(
+                                "the English subtitle could not be embedded in the video")
                     await _report(progress, "downloaded")
                     return {
                         "path": str(final),
@@ -1404,6 +1491,8 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         "codec": "x265" if use_x265 else "x264",
                     }
             except encoder.EncodeError:
+                raise
+            except SubtitleError:
                 raise
             except Exception as exc:
                 last = exc
@@ -1826,12 +1915,14 @@ def split_for_telegram(path: str, max_mb: int = 48, max_parts: int = 40) -> list
         n = max(1, min(max_parts, int(-(-size_mb // target))))
         pattern = str(seg_dir / f"{safe_name(src.stem)}_part%02d{src.suffix}")
         _run_sync(
-            ["ffmpeg", "-y", "-i", str(src), "-c", "copy", "-map", "0",
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-i", str(src), "-c", "copy", "-map", "0",
              "-f", "segment", "-segment_time", f"{total / n:.3f}",
              "-reset_timestamps", "1", pattern],
             timeout=60 * 60, check=False,
         )
-        parts = sorted(seg_dir.glob(f"*{src.suffix}"))
+        parts = [p for p in sorted(seg_dir.glob(f"*{src.suffix}"))
+                 if p.stat().st_size > 0]
         if not parts:
             break
         biggest = max(p.stat().st_size for p in parts) / 1048576
@@ -1839,6 +1930,8 @@ def split_for_telegram(path: str, max_mb: int = 48, max_parts: int = 40) -> list
             break
         # Too big: more slices, and let the next pass aim under the limit.
         target = max(10.0, target * (max_mb / biggest) * 0.9)
+    if not parts:
+        raise RuntimeError("the episode could not be split for Telegram")
     return [str(p) for p in parts]
 
 

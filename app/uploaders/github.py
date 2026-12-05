@@ -101,6 +101,24 @@ def _delete_asset(full: str, asset_id: int) -> None:
         pass
 
 
+def _clear_name(full: str, release_id: int, name: str, wait: float = 25.0) -> bool:
+    """Delete every asset with this name and wait until GitHub really drops it.
+
+    GitHub answers 422 already_exists while a deleted asset is still settling,
+    so firing the upload immediately after the DELETE makes a retry fail forever.
+    """
+    deadline = time.time() + wait
+    while True:
+        left = [a for a in _assets(full, release_id) if a.get("name") == name]
+        if not left:
+            return True
+        for asset in left:
+            _delete_asset(full, asset["id"])
+        if time.time() > deadline:
+            return False
+        time.sleep(2)
+
+
 def _proxy_link(full: str, asset_id: int, filename: str) -> str:
     """A link that downloads the asset with the exact name the user asked for.
 
@@ -139,7 +157,7 @@ def _result(full: str, rel: dict, asset: dict, size: int, filename: str) -> dict
 
 
 def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
-           progress=None, label: str = None) -> dict:
+           progress=None, label: str = None, _unique: bool = False) -> dict:
     """Upload one file to a GitHub release, tolerating a half-finished retry.
 
     A previous attempt can leave an empty or partial asset behind; GitHub then
@@ -152,6 +170,11 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
     """
     full = repo or ensure_repo()
     asset_name = asset_name or Path(path).name
+    # GitHub rewrites spaces to dots in asset names ("Name S01E01.mp4" becomes
+    # "Name.S01E01.mp4"). Use that same form for lookup and upload, otherwise a
+    # retry never finds its own asset and GitHub answers 422 already_exists
+    # forever. ``label`` still carries the pretty, space-preserving name.
+    asset_name = asset_name.replace(" ", ".")
     label = label or asset_name
     tag = tag.replace(" ", "-")[:80]
     size = Path(path).stat().st_size
@@ -162,7 +185,8 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
         if int(asset.get("size") or 0) == size and asset.get("state") == "uploaded":
             _set_label(full, asset["id"], label)
             return _result(full, rel, asset, size, label)
-        _delete_asset(full, asset["id"])
+    if existing:
+        _clear_name(full, rel["id"], asset_name)
 
     last = None
     for attempt in range(1, 4):
@@ -186,16 +210,21 @@ def upload(path: str, tag: str, asset_name: str = None, repo: str = None,
             data["label"] = label
             return _result(full, rel, data, size, label)
         if r is not None and r.status_code in (422, 409):
-            # Our own interrupted attempt is in the way: clear it and go again.
-            for asset in [a for a in _assets(full, rel["id"])
-                          if a.get("name") == asset_name]:
-                _delete_asset(full, asset["id"])
+            # Our own interrupted attempt is in the way: clear it, wait for
+            # GitHub to finish the delete, then go again.
+            _clear_name(full, rel["id"], asset_name)
             last = GithubError(f"asset upload failed: {r.status_code} {r.text[:160]}")
         elif r is not None:
             last = GithubError(f"asset upload failed: {r.status_code} {r.text[:160]}")
         else:
             last = GithubError(f"asset upload failed: {last}")
         time.sleep(4 * attempt)
+    if not _unique:
+        # A name can stay reserved even after the delete settles. Deliver under
+        # a unique asset name instead of losing the whole upload; the label
+        # still shows the pretty episode name on the release page.
+        unique = f"{Path(asset_name).stem}-{int(time.time())}{Path(asset_name).suffix}"
+        return upload(path, tag, unique, repo, progress, label, _unique=True)
     raise last if isinstance(last, Exception) else GithubError(str(last))
 
 

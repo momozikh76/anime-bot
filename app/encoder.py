@@ -557,7 +557,8 @@ def _concat_mux(listfile, source, subtitle, out) -> None:
     cmd += maps + ["-c:v", "copy", "-c:a", "copy"]
     if want_sub:
         cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
-                "-metadata:s:s:0", "title=English", "-disposition:s:0", "default"]
+                "-metadata:s:s:0", "title=English",
+                "-disposition:s:0", "default+forced"]
     cmd += ["-tag:v", "hvc1", "-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True)
     video.unlink(missing_ok=True)
