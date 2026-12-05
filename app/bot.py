@@ -18,7 +18,7 @@ from telegram.request import HTTPXRequest
 from . import db, downloader, backup, encoder
 from .config import (
     BOT_TOKEN, BOT_API_URL, ADMIN_IDS, QUALITIES, X265,
-    DAILY_LIMIT_PER_USER, MAX_FILE_MB, GITHUB_TOKEN,
+    DAILY_LIMIT_PER_USER, MAX_FILE_MB, GITHUB_TOKEN, GDRIVE_TOKEN_JSON,
 )
 from .sources import anikoto, anikoto_native, mkissa
 from .sources.anikoto import SourceError
@@ -1666,6 +1666,100 @@ async def run_job(app, user_id: int, job_id: int, chat_id: int, message_id: int,
         _release_if_terminal(job_id)
 
 
+async def _deliver(bot, chat_id: int, res: dict, meta: dict, ud: dict, edit, lang: str):
+    """Send the finished file to the chosen target, with fast, local fallback.
+
+    The download has already succeeded and the file is on disk, so nothing here
+    may throw the job back into the download retry loop. Each target gets two
+    quick attempts; if it still refuses, the episode is delivered another way
+    (Telegram → GitHub → Drive, or Drive → GitHub → Telegram) so the user gets
+    their file in seconds instead of a multi-minute re-download.
+    """
+    target = ud.get("target", "telegram")
+    parts = None
+    link = None
+    note = ""
+
+    async def try_drive():
+        pruned = {"b": 0}
+        info = await _upload_drive(res, edit, pruned)
+        extra = ""
+        if pruned["b"]:
+            extra = tr(
+                lang,
+                "ℹ️ گوگل درایو پر بود، بنابراین قدیمی‌ترین قسمت‌های همین ربات "
+                "خودکار پاک شدند تا این قسمت جا شود. فایل‌های دیگر حسابت دست "
+                "نخورده‌اند.",
+                "ℹ️ Google Drive was full, so the oldest episodes this bot had "
+                "uploaded were removed automatically to make room. Nothing else "
+                "in your account was touched.")
+        return info.get("link"), extra
+
+    async def try_github():
+        info = await _upload_github(res, meta, ud, edit)
+        return info.get("link")
+
+    async def try_telegram():
+        return await send_telegram(bot, chat_id, res, ud, on_part=edit)
+
+    # Order the attempts: the chosen target first, then sensible fallbacks.
+    order = {
+        "drive": ["drive", "github", "telegram"],
+        "github": ["github", "telegram", "drive"],
+        "telegram": ["telegram", "github", "drive"],
+    }.get(target, ["telegram"])
+    # Do not waste a fallback slot on a target that is not configured at all.
+    if not GITHUB_TOKEN:
+        order = [c for c in order if c != "github"]
+    if not GDRIVE_TOKEN_JSON:
+        order = [c for c in order if c != "drive"]
+    if target not in order:
+        order.insert(0, target)
+
+    last = None
+    for choice in order:
+        for attempt in (1, 2):
+            try:
+                if choice == "drive":
+                    link, extra = await try_drive()
+                    note = extra or note
+                    return "drive", link, None, note
+                if choice == "github":
+                    link = await try_github()
+                    if choice != target:
+                        note = tr(
+                            lang,
+                            f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، "
+                            "بنابراین این قسمت در گیت‌هاب آرشیو شد.",
+                            f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
+                            "respond, so this episode was archived on GitHub instead.")
+                    return "github", link, None, note
+                parts = await try_telegram()
+                if choice != target:
+                    note = tr(
+                        lang,
+                        f"ℹ️ مقصد انتخابی ({tlabel(lang, target)}) پاسخ نداد، "
+                        "بنابراین فایل مستقیم در تلگرام فرستاده شد.",
+                        f"ℹ️ The chosen destination ({tlabel(lang, target)}) did not "
+                        "respond, so the file was sent here in Telegram instead.")
+                return "telegram", None, parts, note
+            except gdrive.DriveQuotaError:
+                # Drive is full with nothing left to prune: go straight on.
+                last = "drive full"
+                break
+            except downloader.Canceled:
+                raise
+            except Exception as exc:
+                last = exc
+                log.warning("delivery to %s failed (attempt %s): %s",
+                            choice, attempt, exc)
+                if attempt == 1:
+                    await asyncio.sleep(3)
+        await edit(tr(lang, f"⚠️ {tlabel(lang, choice)} پاسخ نداد؛ روش دیگری را امتحان می‌کنم...",
+                      f"⚠️ {tlabel(lang, choice)} did not respond; trying another way..."))
+    raise RuntimeError(f"delivery failed: {last}")
+
+
 async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_id: int,
                          ud: dict, view: Progress | None = None):
     bot = app.bot
@@ -1758,45 +1852,13 @@ async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_i
             await _send_file(bot, "document", chat_id, res["path"],
                              tr(lang, "زیرنویس انگلیسی", "English subtitle")
                              + f" — {Path(res['path']).stem}")
-        elif target == "drive":
-            pruned = {"b": 0}
-            try:
-                info = await _upload_drive(res, edit, pruned)
-                link = info.get("link")
-            except gdrive.DriveQuotaError:
-                # Google Drive's free 15 GB is full and nothing old was left to
-                # remove. Rather than fail the episode, deliver it to GitHub.
-                if not GITHUB_TOKEN:
-                    raise
-                await edit(tr(lang,
-                              "☁️ گوگل درایو پر است؛ همین قسمت را در گیت‌هاب آرشیو می‌کنم...",
-                              "☁️ Google Drive is full; archiving this episode on GitHub instead..."))
-                info = await _upload_github(res, meta, ud, edit)
-                link = info.get("link")
-                target = "github"
-                drive_note = tr(
-                    lang,
-                    "ℹ️ فضای رایگان گوگل درایو (۱۵ گیگابایت) کامل پر بود و فایل قدیمی‌ای "
-                    "هم برای پاک کردن نمانده بود، بنابراین این قسمت در گیت‌هاب آرشیو شد.",
-                    "ℹ️ Your free Google Drive (15 GB) was completely full with nothing "
-                    "left to remove, so this episode was archived on GitHub instead.")
-            if pruned["b"]:
-                # The bot made room by deleting its own oldest uploads; say so,
-                # because the user's older episodes may no longer be there.
-                drive_note = tr(
-                    lang,
-                    "ℹ️ گوگل درایو پر بود، بنابراین قدیمی‌ترین قسمت‌های همین ربات "
-                    "خودکار پاک شدند تا این قسمت جا شود. فایل‌های دیگر حسابت دست "
-                    "نخورده‌اند.",
-                    "ℹ️ Google Drive was full, so the oldest episodes this bot had "
-                    "uploaded were removed automatically to make room. Nothing else "
-                    "in your account was touched.")
-        elif target == "github":
-            info = await _upload_github(res, meta, ud, edit)
-            link = info.get("link")
         else:
-            parts = await send_telegram(bot, chat_id, res, ud, on_part=edit)
-            link = res.get("fallback_link") or link
+            # Delivery is a separate step from downloading. The file is already on
+            # disk, so a failed upload must be retried (and fall back) right here,
+            # never by waiting 45/90 s and running the whole job again: that is
+            # what made picking Drive/Telegram feel like it retried for minutes.
+            target, link, parts, drive_note = await _deliver(
+                bot, chat_id, res, meta, ud, edit, lang)
 
         # Record the delivery the moment the file lands: a later hiccup must never
         # upload the same episode again (that used to produce two links).
@@ -2008,10 +2070,9 @@ async def _upload_github(res, meta, ud, edit):
         info = await asyncio.to_thread(
             gh.upload, res["path"], tag, asset_name=pretty, label=pretty,
             progress=lambda p: pct.__setitem__("v", int(p)))
-        # Prefer the /d/ link: GitHub stores the asset with dots, our endpoint
-        # serves the same bytes with the spaced name the user asked for.
-        if info.get("proxy_link"):
-            info["link"] = info["proxy_link"]
+        # Deliver GitHub's own download link, as the user asked for GitHub. A /d/
+        # proxy link would stream through this free host instead and die with it;
+        # the release label keeps the spaced name on the release page.
         return info
     finally:
         pct["done"] = True

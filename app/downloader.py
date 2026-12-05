@@ -1159,12 +1159,20 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
 
                 urls = (info.get("subtitle_tracks") or info.get("subtitles") or [])
                 sub_path = await _subtitle(urls, final, expected)
-                if (not sub_path and str(slug).startswith("mk:") and not urls):
+                if not sub_path:
+                    # No usable embedded track (or it could not be fetched): try
+                    # Anikoto's separate English subtitle for the same episode. This
+                    # is what a Japanese-audio episode needs when its server ships
+                    # none, so it must not be limited to one source.
                     await _report(progress, "fetching English subtitle")
-                    extra = await asyncio.to_thread(_anikoto_subs, anime_title,
-                                                    episode, audio)
-                    sub_path = await _subtitle(extra["tracks"], final,
-                                               extra["duration"] or expected)
+                    try:
+                        extra = await asyncio.to_thread(_anikoto_subs, anime_title,
+                                                        episode, audio)
+                    except Exception:
+                        extra = {"tracks": [], "duration": 0.0}
+                    if extra.get("tracks"):
+                        sub_path = await _subtitle(extra["tracks"], final,
+                                                   extra["duration"] or expected)
                 if not sub_path:
                     # _subtitle raises SubtitleError when it is sure the full
                     # dialogue does not exist; a plain None means the tracks could
@@ -1237,9 +1245,24 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                             "-o", str(final),
                             *_headers(finfo["referer"]), finfo["url"]])
                 if _complete(final, float(fstreams.get("duration") or 0), True):
+                    fdur = float(fstreams.get("duration") or 0)
                     sub_path = await _subtitle(
                         finfo.get("subtitle_tracks") or finfo.get("subtitles") or [],
-                        final, float(fstreams.get("duration") or 0))
+                        final, fdur)
+                    if not sub_path:
+                        # Same rule as the main path: a Japanese-audio episode must
+                        # carry its English subtitle, so try the separate source.
+                        try:
+                            extra = await asyncio.to_thread(_anikoto_subs, anime_title,
+                                                            episode, audio)
+                        except Exception:
+                            extra = {"tracks": [], "duration": 0.0}
+                        if extra.get("tracks"):
+                            sub_path = await _subtitle(extra["tracks"], final,
+                                                       extra["duration"] or fdur)
+                    if not sub_path:
+                        raise SubtitleError(
+                            "this episode has no English subtitle track")
                     soft = False
                     if use_x265:
                         final, soft = await _x265(
@@ -1455,8 +1478,15 @@ async def _subtitle(urls, video: Path, duration: float = 0.0) -> Path | None:
                 text = c.get(url).text
             if not text:
                 continue
-            if text.strip().startswith("WEBVTT"):
+            # Strip a UTF-8 BOM first: the sources serve tracks with one, and it
+            # used to defeat the WEBVTT check below, so the track was treated as
+            # unreadable and the episode shipped with no subtitle.
+            text = text.lstrip("\ufeff")
+            if text.strip().startswith("WEBVTT") or ("-->" in text and "Dialogue:" not in text):
                 text = vtt_to_srt(text)
+            elif "[Script Info]" in text and "Dialogue:" in text:
+                # Some servers really do ship ASS; handle both without guessing.
+                text = ass_to_srt(text)
             if "-->" not in text:
                 continue
             cues, chars = _subtitle_stats(text)
@@ -1501,6 +1531,80 @@ async def _subtitle(urls, video: Path, duration: float = 0.0) -> Path | None:
     return target
 
 
+def ass_to_srt(ass: str) -> str:
+    """Convert an Advanced SubStation Alpha (ASS/SSA) script to SRT.
+
+    The anime sources ship their English tracks as ASS, not VTT, so a VTT-only
+    converter silently rejected every track and the episode was delivered with no
+    subtitle at all. Only the dialogue events are kept: ASS timing is
+    ``H:MM:SS.cc`` and the text is the last of nine comma-separated fields.
+    """
+    if "Dialogue:" not in ass:
+        return ""
+    out, idx = [], 1
+    seen = set()
+    for raw in ass.replace("\r", "").split("\n"):
+        line = raw.strip()
+        if not line.lower().startswith("dialogue:"):
+            continue
+        # Dialogue: layer,start,end,style,name,marginL,marginR,marginV,effect,text
+        parts = line.split(",", 9)
+        if len(parts) < 10:
+            continue
+        start, end, text = parts[1].strip(), parts[2].strip(), parts[9]
+        a = _ass_ts(start)
+        c = _ass_ts(end)
+        if not a or not c:
+            continue
+        body = _clean_cue(text)
+        if not body:
+            continue
+        key = (a, body)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f"{idx}\n{a} --> {c}\n{body}\n")
+        idx += 1
+    return "\n".join(out)
+
+
+def _ass_ts(t: str) -> str:
+    """``H:MM:SS.cc`` (ASS) to ``HH:MM:SS,mmm`` (SRT)."""
+    m = re.match(r"^\s*(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$", t)
+    if not m:
+        return ""
+    h, mnt, s, frac = m.groups()
+    ms = int((frac + "00")[:3]) if len(frac) <= 3 else int(frac[:3])
+    return f"{int(h):02d}:{int(mnt):02d}:{int(s):02d},{ms:03d}"
+
+
+# A cue that is only ASS vector-drawing coordinates (\\p1..\\p0), e.g.
+# "m 2 0 l 1920 0 1920 160 0 160". Not dialogue; must never be shipped.
+_DRAWING_RE = re.compile(r"^[mlbspcMLBSPC0-9.,\-\s]+$")
+
+
+def _clean_cue(raw: str) -> str:
+    """Turn one subtitle body into clean dialogue text (or "" to drop it).
+
+    The sources serve *typeset* tracks: real lines plus a karaoke section where
+    every single letter is its own cue (``<b>e</b>``), plus vector-drawing cues.
+    Shipping those made a subtitle that was mostly noise, so single-character
+    cues and drawing coordinates are dropped here for both VTT and ASS.
+    """
+    body = re.sub(r"\{[^}]*\}", "", raw)                     # ASS override blocks
+    body = body.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    body = re.sub(r"<[^>]+>", "", body)                      # <b>, <i>, <c.x>, ...
+    body = body.replace("\u200b", "").strip()
+    if not body:
+        return ""
+    # A lone letter is karaoke timing, never a whole subtitle line.
+    if len(body) <= 1:
+        return ""
+    if _DRAWING_RE.match(body):
+        return ""
+    return body
+
+
 def vtt_to_srt(vtt: str) -> str:
     def ts(t: str) -> str:
         t = t.replace(".", ",")
@@ -1512,6 +1616,7 @@ def vtt_to_srt(vtt: str) -> str:
         h, m, rest = t.split(":")
         return f"{int(h):02d}:{int(m):02d}:{rest}"
     out, idx = [], 1
+    seen = set()
     blocks = re.split(r"\n\s*\n", vtt.replace("\r", ""))
     for b in blocks:
         lines = [l for l in b.split("\n") if l.strip() and not l.strip().startswith("WEBVTT")]
@@ -1522,9 +1627,14 @@ def vtt_to_srt(vtt: str) -> str:
             continue
         a, _, c = times.partition("-->")
         body = [l for l in lines if l is not times and not l.strip().isdigit()]
-        text = re.sub(r"<[^>]+>", "", "\n".join(body)).strip()
+        text = _clean_cue("\n".join(body))
         if not text:
             continue
+        # Karaoke repeats the same cue several times at the same instant; keep one.
+        key = (a.strip(), text)
+        if key in seen:
+            continue
+        seen.add(key)
         out.append(f"{idx}\n{ts(a.strip())} --> {ts(c.strip())}\n{text}\n")
         idx += 1
     return "\n".join(out)

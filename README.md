@@ -22,6 +22,14 @@ before a temporary release upload, the encode workflow checks the result (hevc,
 duration, audio, subtitle) before the bot downloads it, and the release is cleaned up
 after. Set `X265=0` to hide the x265 choice and always deliver the source codec.
 
+English subtitles arrive from the sources as WebVTT or ASS and are usually *typeset*:
+next to the dialogue they carry a karaoke block where every single letter is its own
+cue and vector-drawing coordinates. Both formats are parsed and that noise is stripped,
+so the soft track contains full dialogue only. Sub (Japanese) and dub episodes are
+treated identically. If an upload to the chosen target fails, the finished file is
+retried and delivered another way (Drive → GitHub → Telegram) within seconds instead of
+re-running the download; GitHub orders return GitHub's own download link.
+
 The free Render box talks to GitHub over a single slow stream, so episodes larger
 than 48 MB are cut into byte ranges and uploaded (and later downloaded) several at
 a time; if a range fails, the transfer falls back to one stream automatically. The
