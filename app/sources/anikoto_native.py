@@ -182,7 +182,8 @@ def manifest(link_id: str) -> dict:
             "subtitle_tracks": tracks}
 
 
-def resolve(slug: str, ep: int, audio: str, skip: str | None = None) -> dict:
+def resolve(slug: str, ep: int, audio: str,
+            skip: str | set[str] | tuple[str, ...] | None = None) -> dict:
     rows = episode_rows(slug, ep)
     candidates = []
     for row in rows:
@@ -202,10 +203,11 @@ def resolve(slug: str, ep: int, audio: str, skip: str | None = None) -> dict:
 
     # Remember the server that worked last time for this episode: it is usually the
     # fastest and least overloaded one, and re-resolving after a restart stays cheap.
-    # `skip` is the server that just failed mid-download, so it goes to the back.
+    # `skip` lists servers that just failed mid-download, so they go to the back.
     cache_key = f"anikoto:srv:{slug}:{ep}:{audio}"
     preferred = db.cache_get(cache_key, ttl=6 * 3600)
-    candidates.sort(key=lambda s: (1 if skip and s["name"] == skip else 0,
+    skip_set = {skip} if isinstance(skip, str) else set(skip or ())
+    candidates.sort(key=lambda s: (1 if s["name"] in skip_set else 0,
                                    0 if preferred and s["name"] == preferred else 1))
 
     last = None

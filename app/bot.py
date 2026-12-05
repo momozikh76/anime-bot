@@ -1983,14 +1983,14 @@ async def _run_job_inner(app, user_id: int, job_id: int, chat_id: int, message_i
         elif isinstance(exc, downloader.CdnBlocked):
             mins = max(1, downloader.cdn_cooldown_left() // 60)
             hint = tr(lang,
-                      "سرورِ منبع، اتصال این سرور را موقتاً مسدود کرده (محافظ ضد ربات). "
-                      f"خودکار تا حدود {mins} دقیقه‌ی دیگر دوباره امتحان می‌شود؛ لطفاً در "
-                      "این فاصله درخواست تازه نزن، چون فقط مسدودسازی را طولانی می‌کند. "
-                      "اگر عجله داری، نسخه‌ی x264 یا کیفیت ۴۸۰p را انتخاب کن.",
-                      "The source's anti-bot shield is temporarily refusing this server. "
-                      f"It retries automatically in about {mins} minute(s); please do not "
-                      "start new requests meanwhile, since that only extends the block. "
-                      "If you need it now, pick x264 or 480p.")
+                      "سرورِ منبع همه‌ی گزینه‌های این قسمت را موقتاً مسدود کرده (محافظ "
+                      "ضد ربات). خودکار سرورهای دیگر امتحان شد و کمی هم صبر شد؛ اگر باز "
+                      f"هم نشد، حدود {mins} دقیقه‌ی دیگر دوباره بزن. انتخاب x264 یا "
+                      "۴۸۰p هم کمک می‌کند.",
+                      "The source's anti-bot shield temporarily refused every server "
+                      "for this episode. Other servers were tried automatically, with "
+                      f"a short wait; if it still failed, retry in about {mins} "
+                      "minute(s). Picking x264 or 480p also helps.")
         elif (isinstance(exc, downloader.DiskFullError)
               or "no space left" in msg.lower()):
             hint = tr(lang,

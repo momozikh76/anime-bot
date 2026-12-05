@@ -132,6 +132,7 @@ class _Health(BaseHTTPRequestHandler):
                     from . import downloader
                     info["probe"] = downloader.probe_stream()
                     info["probe"]["cdn_cooldown_s"] = downloader.cdn_cooldown_left()
+                    info["probe"]["cdn_cooldowns"] = downloader.cdn_cooldowns()
                     info["probe"]["impersonate"] = downloader.has_impersonate()
                 except Exception as exc:
                     info["probe"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}

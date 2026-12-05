@@ -61,8 +61,12 @@ single-runner encode instead of hanging.
   (about two segments a second), slows down when the host pushes back, and keeps
   every downloaded segment on disk, so a retry resumes exactly where the last one
   stopped instead of starting the episode again. Only a real anti-bot challenge
-  page (a named WAF block, not a plain 403/429) stops a job and sets a cooldown.
-  Chrome TLS impersonation is tried automatically when plain HTTP is refused.
+  page (a named WAF block, not a plain 403/429) stops a job. The cooldown is kept
+  **per CDN host**, so one walled show can never lock other anime out, and the bot
+  tries the episode's other servers before giving up. A challenge on the first
+  segment is retried after a short wait first, because Cloudflare serves the same
+  page for a brief rate limit. Chrome TLS impersonation is tried automatically
+  when plain HTTP is refused.
 - **GitHub** keeps only the newest `GITHUB_KEEP_RELEASES` releases (default 80) and
   prunes the rest hourly, so the archive never grows without bound. Temporary encode
   releases are deleted too.

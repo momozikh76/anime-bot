@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -45,24 +45,61 @@ class CdnBlocked(RuntimeError):
 _BLOCK_MARKERS = (b"you have been blocked", b"attention required", b"cloudflare",
                   b"just a moment", b"enable cookies", b"verify you are human")
 
-# Once the CDN refuses us, keep every new job away from it for a while. A single
-# segment probe may lift the cooldown early, so a recovered CDN is usable at once.
-_cooldown = {"until": 0.0, "reason": ""}
+# Once a CDN *host* refuses us, keep new work away from that host for a while.
+# The cooldown is per host on purpose: the source rotates hosts per show/session
+# (e.g. lencp.crystaldrift.website vs p4f9j.distantdaydreams.org), so a wall on
+# one show's host must never lock every other anime out of a healthy one. That
+# global lock is what made unrelated jobs fail instantly for ~19 minutes.
+# A single successful segment clears the host early, so recovery is instant.
+_COOLDOWN_SECONDS = 300
+_cooldown = {"hosts": {}, "reason": ""}
 
 
-def cdn_cooldown_left() -> int:
-    return max(0, int(_cooldown["until"] - time.time()))
+def _host_of(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
 
 
-def mark_blocked(seconds: int = 1200, reason: str = "") -> None:
-    _cooldown["until"] = max(_cooldown["until"], time.time() + seconds)
+def cdn_cooldown_left(host: str | None = None) -> int:
+    """Seconds left for `host`; with no host, the longest active cooldown."""
+    now = time.time()
+    if host:
+        entry = _cooldown["hosts"].get(host.lower())
+        return max(0, int(entry["until"] - now)) if entry else 0
+    return max([0] + [int(e["until"] - now) for e in _cooldown["hosts"].values()])
+
+
+def mark_blocked(seconds: int = _COOLDOWN_SECONDS, reason: str = "",
+                 host: str | None = None) -> None:
+    now = time.time()
+    # Drop expired hosts so the map cannot grow forever as the CDN rotates.
+    for old in [h for h, e in _cooldown["hosts"].items() if e["until"] <= now]:
+        _cooldown["hosts"].pop(old, None)
+    if host:
+        key = host.lower()
+        cur = _cooldown["hosts"].get(key) or {}
+        until = max(cur.get("until", 0.0), now + seconds)
+        _cooldown["hosts"][key] = {"until": until,
+                                   "reason": reason or cur.get("reason", "")}
     if reason:
         _cooldown["reason"] = reason
 
 
-def clear_blocked() -> None:
-    _cooldown["until"] = 0.0
+def clear_blocked(host: str | None = None) -> None:
+    if host:
+        _cooldown["hosts"].pop(host.lower(), None)
+        return
+    _cooldown["hosts"].clear()
     _cooldown["reason"] = ""
+
+
+def cdn_cooldowns() -> dict[str, int]:
+    """Active per-host cooldowns, for /diag."""
+    now = time.time()
+    return {h: int(e["until"] - now) for h, e in _cooldown["hosts"].items()
+            if e["until"] > now}
 
 
 def looks_blocked(status: int, body: bytes, ctype: str = "") -> bool:
@@ -423,32 +460,54 @@ async def _fetch_segments(segments: list[str], dest: Path, referer: str,
         await _rate_gate()
 
     async with httpx.AsyncClient(**kw) as client:
-        try:
-            r = await client.get(segments[0])
-            status, body, ctype = r.status_code, r.content, r.headers.get("content-type", "")
-        except Exception:
-            status, body, ctype = 0, b"", ""
+        host = _host_of(segments[0])
+
+        async def probe_first():
+            try:
+                r = await client.get(segments[0])
+                return r.status_code, r.content, r.headers.get("content-type", "")
+            except Exception:
+                return 0, b"", ""
+
+        status, body, ctype = await probe_first()
         use_cffi = False
         if status == 200 and len(body) > 500:
-            clear_blocked()
+            clear_blocked(host)
         elif hard_wall(status, body, ctype):
-            # An actual challenge page: try one browser-fingerprint request, then
-            # stop rather than flood a host that is deliberately shutting us out.
+            # A challenge page. First rule out a TLS-fingerprint block: one
+            # Chrome-impersonated request is cheap and often passes.
+            log.warning("segment wall on %s: HTTP %s type=%r body=%r",
+                        host, status, (ctype or "")[:60], (body or b"")[:160])
             try:
                 probe = await asyncio.to_thread(_cffi_get, segments[0], headers)
             except Exception:
                 probe = None
             if probe and probe[0] == 200 and len(probe[1]) > 500:
                 use_cffi = True
-                clear_blocked()
+                clear_blocked(host)
             else:
-                mark_blocked(reason=f"{label}: HTTP {status}")
-                raise CdnBlocked(
-                    f"{label}: the source is refusing this server "
-                    f"(HTTP {status}); it will be retried later")
+                # Cloudflare serves the same page for a short rate limit and for
+                # a real ban. A single segment always answers 200 when we are
+                # merely throttled, so wait out the short window before calling
+                # it a ban and moving to another server.
+                for wait in (20, 40):
+                    await _sleep(wait)
+                    s2, b2, c2 = await probe_first()
+                    if s2 == 200 and len(b2) > 500:
+                        status, body, ctype = s2, b2, c2
+                        clear_blocked(host)
+                        break
+                else:
+                    mark_blocked(reason=f"{label}: HTTP {status}", host=host)
+                    raise CdnBlocked(
+                        f"{label}: the source is refusing this server "
+                        f"(HTTP {status}); trying another server")
         elif status in (0, 403, 429, 503):
-            # Looks like a rate limit or a transient error: pace harder instead
-            # of giving up, and let the workers below find out which it is.
+            # A bare refusal with no challenge page is the rate limit talking:
+            # pace harder instead of giving up, and let the workers decide.
+            if looks_blocked(status, body, ctype):
+                log.warning("segment rate limit on %s: HTTP %s type=%r body=%r",
+                            host, status, (ctype or "")[:60], (body or b"")[:120])
             pace["rps"] = max(pace["floor"], pace["rps"] * 0.6)
 
         async def do_get(i: int):
@@ -484,6 +543,7 @@ async def _fetch_segments(segments: list[str], dest: Path, referer: str,
                 await _report(progress, f"{label} resuming {len(todo)} left")
             throttled = {"hits": 0}
             printed = {"n": -1}
+            before = state["done"]
             stop = asyncio.Event()
             # Anything that stays refused after this pass is retried in the next.
             queue = asyncio.Queue()
@@ -547,6 +607,14 @@ async def _fetch_segments(segments: list[str], dest: Path, referer: str,
 
             if all(have(i) for i in range(total)):
                 break
+            if state["done"] == before and throttled["hits"] and pass_no >= 2:
+                # A whole paced pass gained nothing and every reply was a
+                # refusal page: this is a wall, not a slow window. Hand the
+                # episode to another server instead of spending the budget.
+                mark_blocked(reason=f"{label}: no progress", host=host)
+                raise CdnBlocked(
+                    f"{label}: the source is refusing this server; "
+                    f"trying another server")
             if time.monotonic() > deadline or pass_no >= 40:
                 break
             left = sum(1 for i in range(total) if not have(i))
@@ -557,6 +625,7 @@ async def _fetch_segments(segments: list[str], dest: Path, referer: str,
     missing = [i for i in range(total) if not have(i)]
     if missing:
         raise RuntimeError(f"{label}: {len(missing)} of {total} segments failed")
+    clear_blocked(host)
     return total
 
 
@@ -860,7 +929,7 @@ async def _download_mp4(url: str, referer: str, final: Path, expected: float = 0
             r = c.get(url)
         if hard_wall(r.status_code, r.content,
                      r.headers.get("content-type", "")):
-            mark_blocked(reason=f"HTTP {r.status_code}")
+            mark_blocked(reason=f"HTTP {r.status_code}", host=_host_of(url))
             raise CdnBlocked(f"the source is blocking this server (HTTP {r.status_code})")
     except CdnBlocked:
         raise
@@ -954,10 +1023,14 @@ def probe_stream(slug: str = "solo-leveling-ilh08", episode: int = 1,
             r = c.get(url)
         out["status"] = r.status_code
         out["bytes"] = len(r.content)
-        out["blocked"] = looks_blocked(r.status_code, r.content,
-                                       r.headers.get("content-type", ""))
+        ctype = r.headers.get("content-type", "")
+        out["blocked"] = looks_blocked(r.status_code, r.content, ctype)
+        out["wall"] = hard_wall(r.status_code, r.content, ctype)
+        host = _host_of(url)
         if out["blocked"]:
-            mark_blocked(reason="probe blocked")
+            # This probe is diagnostic only: it must not set a cooldown from a
+            # single request, or a momentary rate-limit page would lock a host
+            # for every job. The download path decides when a wall is real.
             # Is it the address, or the handshake? One Chrome-fingerprint fetch
             # of the same URL tells us whether impersonation is the way out.
             try:
@@ -965,7 +1038,7 @@ def probe_stream(slug: str = "solo-leveling-ilh08", episode: int = 1,
                 out["impersonate"] = {"status": s2, "bytes": len(b2),
                                       "blocked": looks_blocked(s2, b2, c2)}
                 if s2 == 200 and len(b2) > 500:
-                    clear_blocked()
+                    clear_blocked(host)
                     out["verdict"] = "blocked for plain HTTP, works with Chrome"
                 else:
                     out["verdict"] = "blocked for both plain HTTP and Chrome"
@@ -1001,37 +1074,58 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
         started = time.monotonic()
         budget = 60 * 50  # whole-episode ceiling, resumes included
         last = None
-        skip = None
         blocked = False
         info = None
-        if cdn_cooldown_left() > 0:
-            # Every new job during a block just extends it. One probe decides
-            # whether the shield has lifted; otherwise fail fast and honestly.
-            await _report(progress, "checking whether the source accepts us again")
-            probe = await asyncio.to_thread(probe_stream, slug, episode, audio)
-            if probe.get("status") == 200 and not probe.get("blocked"):
-                clear_blocked()
-            else:
-                left = max(60, cdn_cooldown_left())
-                raise CdnBlocked(
-                    f"the source is still refusing this server; "
-                    f"about {left // 60} minute(s) left")
-        for attempt in range(1, 7):
+        tried: dict[str, str] = {}   # server name -> CDN host that refused it
+        waits = 0
+        wait_next = True
+        for attempt in range(1, 9):
             _check_cancel()
             if time.monotonic() - started > budget:
                 break
-            if attempt > 1:
+            if attempt > 1 and wait_next:
                 # Segments already on disk are reused, so each attempt only
                 # needs to fetch what is left. The wait lets the host's rate
                 # window roll over before asking again.
                 left_now = _saved_segments(outdir)
                 prefix = f" ({left_now} segments saved)" if left_now else ""
-                await _report(progress, f"retrying ({attempt}/6){prefix}")
+                await _report(progress, f"retrying ({attempt}/8){prefix}")
                 await _sleep(min(90, 20 * attempt))
+            wait_next = True
+            cur_host = ""
             try:
                 await _report(progress, "resolving stream")
                 info = await asyncio.to_thread(_resolve_info, anime_title, slug,
-                                               episode, audio, skip)
+                                               episode, audio, tuple(tried) or None)
+                host = _host_of(info.get("url") or "")
+                cur_host = host
+                left = cdn_cooldown_left(host) if host else 0
+                if left > 0:
+                    server = info.get("server")
+                    if server not in tried:
+                        # This host is cooling down but another server exists:
+                        # use it instead of making every job wait for one host.
+                        tried[server] = host
+                        await _report(progress,
+                                      f"{host} is cooling down; trying another server")
+                        wait_next = False
+                        continue
+                    # Every server we know is cooling. Wait out the shortest
+                    # window once instead of failing the user immediately.
+                    waits += 1
+                    if waits > 2:
+                        last = CdnBlocked(
+                            f"the source is still refusing this server; "
+                            f"about {max(1, left // 60)} minute(s) left")
+                        blocked = True
+                        break
+                    pause = min(left, 120)
+                    await _report(progress,
+                                  f"waiting {pause}s for the source to accept us again")
+                    await _sleep(pause)
+                    clear_blocked(host)
+                    wait_next = False
+                    continue
                 # Do NOT switch servers just because this attempt failed: the same
                 # server's segment files stay on disk, and the next attempt resumes
                 # from them. Only a real CDN refusal (below) moves to another server.
@@ -1058,10 +1152,29 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
 
                     seg_root = outdir / "segments"
                     vmeta = await asyncio.to_thread(media_playlist, streams["video"], info["referer"])
+                    # The playlist can point at a different host than info["url"]
+                    # (the CDN rotates hosts per session). Check the host that
+                    # actually serves the segments, so a cooling host is skipped
+                    # immediately instead of spending a 60 s wall probe on it.
+                    if vmeta["segments"]:
+                        seg_host = _host_of(vmeta["segments"][0])
+                        if seg_host:
+                            cur_host = seg_host
+                            if cdn_cooldown_left(seg_host) > 0:
+                                raise CdnBlocked(
+                                    f"{seg_host} is cooling down; "
+                                    f"trying another server")
                     ameta = None
                     if streams.get("audio"):
                         ameta = await asyncio.to_thread(media_playlist, streams["audio"],
                                                         info["referer"])
+                        if ameta.get("segments"):
+                            audio_host = _host_of(ameta["segments"][0])
+                            if audio_host and cdn_cooldown_left(audio_host) > 0:
+                                cur_host = audio_host
+                                raise CdnBlocked(
+                                    f"{audio_host} is cooling down; "
+                                    f"trying another server")
                     # Stable across re-resolves: the same server at the same height
                     # keeps its partial download, a different one starts clean.
                     src_key = f"{info.get('server') or 'cdn'}:{h}"
@@ -1090,10 +1203,11 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                         except Exception:
                             pass
                         if hard_wall(pstatus, pbody, pctype):
-                            mark_blocked(reason=f"HTTP {pstatus}")
+                            mark_blocked(reason=f"HTTP {pstatus}",
+                                         host=_host_of(probe_url))
                             raise CdnBlocked(
                                 f"the source is blocking this server (HTTP {pstatus}); "
-                                f"it will be retried later")
+                                f"trying another server")
                         if pstatus in (0, 403, 429, 503):
                             # Rate limited rather than walled: let ffmpeg's own
                             # reconnect logic ride it out at a slower pace.
@@ -1182,7 +1296,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                             "this episode has no English subtitle track")
                     raise RuntimeError("the English subtitle could not be fetched")
                 soft = False
-                shutil.rmtree(seg_root, ignore_errors=True)
+                shutil.rmtree(outdir / "segments", ignore_errors=True)
                 if use_x265:
                     final, soft = await _x265(final, sub_path, outdir, anime_title,
                                               slug, episode, audio, quality,
@@ -1204,15 +1318,23 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
             except CdnBlocked as exc:
                 last = exc
                 blocked = True
-                log.warning("download attempt %s refused by the CDN: %s", attempt, exc)
+                srv = info.get("server") if isinstance(info, dict) else None
+                host = cur_host or (_host_of((info or {}).get("url") or "")
+                                    if isinstance(info, dict) else "")
+                log.warning("download attempt %s refused by the CDN (%s, %s): %s",
+                            attempt, srv, host or "-", exc)
                 _rm(final)
-                if attempt >= 2:
+                if srv:
+                    tried[srv] = host
+                # Try every server this episode has before giving up: one walled
+                # server/host must not sink the whole download.
+                if attempt >= 8 or len(tried) >= 6:
                     break
                 # A refusal is the one case where the partial files are useless:
                 # this server will not serve them. Move to another server.
                 shutil.rmtree(outdir / "segments", ignore_errors=True)
-                skip = info.get("server") if isinstance(info, dict) else skip
                 await _report(progress, "source blocked us; trying another server")
+                wait_next = False
                 continue
             except encoder.EncodeError:
                 shutil.rmtree(outdir / "segments", ignore_errors=True)
@@ -1293,7 +1415,7 @@ async def download(anime_title: str, slug: str, episode: int, audio: str, qualit
                     raise CdnBlocked(
                         f"the source refused this server: {str(exc)[:150]}")
 
-        raise RuntimeError(f"download failed after 6 tries: {last}")
+        raise RuntimeError(f"download failed after 8 tries: {last}")
 
 
 def _anikoto_match(anime_title: str, episode: int, audio: str):
@@ -1325,11 +1447,12 @@ def _anikoto_match(anime_title: str, episode: int, audio: str):
 
 
 def _resolve_info(anime_title: str, slug: str, episode: int, audio: str,
-                  skip: str | None = None) -> dict:
+                  skip: str | set[str] | tuple[str, ...] | None = None) -> dict:
     """Resolve on MKissa, then fall back to Anikoto for the same episode."""
     if str(slug).startswith("mk:"):
         try:
-            return mkissa.resolve(slug, episode, audio, skip)
+            first = next(iter(skip)) if isinstance(skip, (set, tuple)) and skip else skip
+            return mkissa.resolve(slug, episode, audio, first)
         except Exception as exc:
             log.warning("mkissa resolve failed (%s); trying anikoto", exc)
         alt = _anikoto_match(anime_title, episode, audio)
@@ -1660,6 +1783,7 @@ async def download_direct(url: str, title: str, job_id: int, quality: str = "720
         raise
     except Exception as exc:
         if "403" in str(exc) or "forbidden" in str(exc).lower():
+            mark_blocked(reason="direct 403", host=_host_of(url))
             raise CdnBlocked(f"the source blocked this server: {str(exc)[:150]}")
         raise
     if not final.exists():
